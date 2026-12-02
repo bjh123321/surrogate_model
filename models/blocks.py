@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 
-from typing import Dict, Iterable, Optional, Set, Tuple
+from typing import Dict, Iterable, Mapping, Optional, Set, Tuple
 
 import torch
 import torch.nn as nn
