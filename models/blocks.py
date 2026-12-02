@@ -396,6 +396,81 @@ def get_lora_parameters(model: nn.Module):
     ]
 
 
+def initialize_selected_slot_weights(
+    model: nn.Module,
+    parent_state_dict: Mapping[str, torch.Tensor],
+    selected_slots: Iterable[int],
+) -> Tuple[int, ...]:
+    """Load parent weights, then randomly reinitialize only selected slot heads.
+
+    Slot numbers are one-based at the CLI boundary.  Shared excitation/channel
+    embeddings and every unselected low/linear/adaptation slot remain inherited
+    from the parent checkpoint.
+    """
+    groups = (getattr(model, "low", None), getattr(model, "lin", None),
+              getattr(model, "adaptation", None))
+    if any(group is None or not hasattr(group, "slots") for group in groups):
+        raise RuntimeError("Slot-only correction requires independent slotwise FDR heads")
+    slot_count = len(groups[0].slots)
+    if any(len(group.slots) != slot_count for group in groups):
+        raise RuntimeError("FDR component heads do not share the same slot count")
+    selected = tuple(sorted({int(value) for value in selected_slots}))
+    if not selected:
+        raise ValueError("At least one slot must be selected")
+    invalid = [value for value in selected if value < 1 or value > slot_count]
+    if invalid:
+        raise ValueError(
+            f"Invalid slot number(s) {invalid}; expected 1..{slot_count}"
+        )
+
+    fresh_state = {
+        key: value.detach().clone()
+        for key, value in model.state_dict().items()
+    }
+    model.load_state_dict(parent_state_dict, strict=True)
+    merged_state = {
+        key: value.detach().clone()
+        for key, value in model.state_dict().items()
+    }
+    for slot_number in selected:
+        slot_index = slot_number - 1
+        prefixes = (
+            f"low.slots.{slot_index}.",
+            f"lin.slots.{slot_index}.",
+            f"adaptation.slots.{slot_index}.",
+        )
+        for prefix in prefixes:
+            matching = [key for key in fresh_state if key.startswith(prefix)]
+            if not matching:
+                raise RuntimeError(
+                    f"Independent slot checkpoint is missing parameters under {prefix!r}"
+                )
+            for key in matching:
+                merged_state[key] = fresh_state[key]
+    model.load_state_dict(merged_state, strict=True)
+    return selected
+
+
+def set_slotwise_trainable(module: nn.Module, selected_slots: Iterable[int]) -> None:
+    """Enable gradients only for the requested one-based slot modules."""
+    if not hasattr(module, "slots"):
+        raise RuntimeError("Slot-specific training requires a slotwise module")
+    selected = tuple(sorted({int(value) for value in selected_slots}))
+    slot_count = len(module.slots)
+    if not selected:
+        raise ValueError("At least one slot must be selected")
+    invalid = [value for value in selected if value < 1 or value > slot_count]
+    if invalid:
+        raise ValueError(
+            f"Invalid slot number(s) {invalid}; expected 1..{slot_count}"
+        )
+    for parameter in module.parameters():
+        parameter.requires_grad_(False)
+    for slot_number in selected:
+        for parameter in module.slots[slot_number - 1].parameters():
+            parameter.requires_grad_(True)
+
+
 def count_parameters(model: nn.Module) -> Tuple[int, int]:
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
