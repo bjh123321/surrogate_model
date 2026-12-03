@@ -525,6 +525,12 @@ def run_component_training(
             raise RuntimeError("Slot-only correction requires a parent checkpoint with independent_slots=True")
         if str(parent_checkpoint.get("fidelity_mode", "")) != "multifidelity":
             raise RuntimeError("Slot-only correction requires a multifidelity parent checkpoint")
+        if parent_checkpoint.get("model_type") != "TargetMultifidelityMFDNN":
+            raise RuntimeError("Parent checkpoint is not a TargetMultifidelityMFDNN component")
+        if tuple(parent_checkpoint.get("target_names", ())) != tuple(target_names):
+            raise RuntimeError("Parent checkpoint target_names do not match selected FDR component")
+        if int(parent_checkpoint.get("K_max", 0)) != int(component_cfg.K_max):
+            raise RuntimeError("Parent checkpoint K_max does not match the current three-slot model")
         component_cfg.selected_slots = list(selected_slots)
         component_cfg.parent_model_state_dict = parent_checkpoint.get("model_state_dict")
         component_cfg.parent_component_dir = str(parent_component_dir)
