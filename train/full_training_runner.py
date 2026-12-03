@@ -357,6 +357,8 @@ def run_component_training(
     args,
     dataset_metadata: Mapping,
     component: str,
+    selected_slots=None,
+    parent_component_dir=None,
 ):
     """Train one independently resumable FDR component network."""
     if component not in FDR_COMPONENT_TARGETS:
@@ -375,6 +377,28 @@ def run_component_training(
     component_cfg.model_type = "TargetMultifidelityMFDNN"
     component_cfg.target_component = component
     component_cfg.model_target_names = list(target_names)
+    if selected_slots is not None:
+        selected_slots = tuple(sorted({int(value) for value in selected_slots}))
+        if not selected_slots or any(value not in (1, 2, 3) for value in selected_slots):
+            raise ValueError("selected_slots must contain one or more values from 1, 2, 3")
+        if parent_component_dir is None:
+            raise RuntimeError("Slot-only correction requires a parent component directory")
+        parent_component_dir = Path(parent_component_dir)
+        parent_checkpoint_path = parent_component_dir / "model.pth"
+        if not parent_checkpoint_path.is_file():
+            raise FileNotFoundError("Parent component checkpoint is missing: {}".format(parent_checkpoint_path))
+        parent_checkpoint = torch.load(parent_checkpoint_path, map_location="cpu")
+        if not isinstance(parent_checkpoint, dict) or not parent_checkpoint.get("independent_slots", False):
+            raise RuntimeError("Slot-only correction requires a parent checkpoint with independent_slots=True")
+        if str(parent_checkpoint.get("fidelity_mode", "")) != "multifidelity":
+            raise RuntimeError("Slot-only correction requires a multifidelity parent checkpoint; simulation-only parents cannot preserve unselected high-fidelity outputs")
+        component_cfg.selected_slots = list(selected_slots)
+        component_cfg.parent_model_state_dict = parent_checkpoint.get("model_state_dict")
+        component_cfg.parent_component_dir = str(parent_component_dir)
+        if not component_cfg.parent_model_state_dict:
+            raise RuntimeError("Parent component checkpoint has no model_state_dict")
+        component_metadata["selected_slots"] = list(selected_slots)
+        component_metadata["slot_initialization"] = "parent_weights_except_selected_random"
     component_cfg.fdr_physical_parameterization = True
     profile_versions = dict(
         getattr(component_cfg, "fdr_component_training_profile_version", {}) or {}
