@@ -19,6 +19,8 @@ from surrogate_model.models.blocks import (
     TargetMFDNN,
     TargetMultifidelityMFDNN,
     count_parameter_groups,
+    initialize_selected_slot_weights,
+    set_slotwise_trainable,
 )
 from surrogate_model.train.dataloaders import (
     build_dataloaders,
@@ -319,7 +321,19 @@ def _add_scope_fields(row: dict, prefix: str, scope_losses: dict):
         row[f"{prefix}_{scope}"] = "" if entry is None else entry["loss"]
 
 
-def _eval_model(model, dl, device, mean, std, target_names, eval_excitation_ids=None):
+def _selected_slot_mask(mask: torch.Tensor, selected_slots):
+    if selected_slots is None:
+        return mask
+    selected = tuple(sorted({int(value) for value in selected_slots}))
+    if not selected or any(value not in (1, 2, 3) for value in selected):
+        raise ValueError("selected_slots must contain one or more values from 1, 2, 3")
+    selected_mask = torch.zeros_like(mask)
+    for slot_number in selected:
+        selected_mask[:, slot_number - 1] = mask[:, slot_number - 1]
+    return selected_mask
+
+
+def _eval_model(model, dl, device, mean, std, target_names, eval_excitation_ids=None, selected_slots=None):
     if dl is None or len(dl.dataset) == 0:
         return None, _part_dict_zero(target_names)
     model.eval()
@@ -333,6 +347,7 @@ def _eval_model(model, dl, device, mean, std, target_names, eval_excitation_ids=
             if filtered is None:
                 continue
             H, M, e, c, mask, y = filtered
+            mask = _selected_slot_mask(mask, selected_slots)
             loss, parts = _representation_loss(
                 model(H, M, e, c), y, mask, mean, std, target_names,
                 outputs_normalized=bool(getattr(model, "outputs_normalized", False)),
@@ -580,6 +595,13 @@ def train_multifidelity_component(
         )
 
     model = TargetMultifidelityMFDNN(cfg).to(device)
+    selected_slots = tuple(getattr(cfg, "selected_slots", ()) or ()) or None
+    if selected_slots is not None:
+        parent_state = getattr(cfg, "parent_model_state_dict", None)
+        if not isinstance(parent_state, dict) or not parent_state:
+            raise RuntimeError("Slot-only correction requires the parent model state dictionary")
+        initialize_selected_slot_weights(model, parent_state, selected_slots)
+        print("[SLOT-SELECTION] updating slots={} only; other slot weights inherited".format(list(selected_slots)), flush=True)
     low_view = _TargetOutputView(model, "low")
     high_view = _TargetOutputView(model, "high")
     mean_sim = torch.as_tensor(out_norm_sim.mean, dtype=torch.float32, device=device)
@@ -615,10 +637,15 @@ def train_multifidelity_component(
     # matching user_for_win7_fixed_exc_channel's per-combination behavior.
     for parameter in model.parameters():
         parameter.requires_grad_(False)
-    for parameter in model.low.parameters():
-        parameter.requires_grad_(True)
+    if selected_slots is None:
+        for parameter in model.low.parameters():
+            parameter.requires_grad_(True)
+        stage1_parameters = list(model.low.parameters())
+    else:
+        set_slotwise_trainable(model.low, selected_slots)
+        stage1_parameters = [p for p in model.low.parameters() if p.requires_grad]
     optimizer1 = torch.optim.AdamW(
-        model.low.parameters(), lr=cfg.lr_low_adam, weight_decay=cfg.weight_decay
+        stage1_parameters, lr=cfg.lr_low_adam, weight_decay=cfg.weight_decay
     )
     scheduler1 = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer1, mode="min", factor=0.5, patience=20, min_lr=1e-6
@@ -638,20 +665,21 @@ def train_multifidelity_component(
             loss, _parts = _representation_loss(
                 prediction,
                 target,
-                mask,
+                _selected_slot_mask(mask, selected_slots),
                 mean_sim,
                 std_sim,
                 target_names,
                 outputs_normalized=True,
             )
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.low.parameters(), 5.0)
+            torch.nn.utils.clip_grad_norm_(stage1_parameters, 5.0)
             optimizer1.step()
             total += float(loss.detach().item()) * H.size(0)
             count += H.size(0)
         train_loss = total / max(count, 1)
         val_loss, _ = _eval_model(
-            low_view, sim_val_dl, device, mean_sim, std_sim, target_names
+            low_view, sim_val_dl, device, mean_sim, std_sim, target_names,
+            selected_slots=selected_slots,
         )
         metric = (
             train_loss
@@ -727,13 +755,19 @@ def train_multifidelity_component(
     freeze_low = bool(getattr(cfg, "freeze_low_stage2", False))
     for parameter in model.parameters():
         parameter.requires_grad_(False)
-    for parameter in model.lin.parameters():
-        parameter.requires_grad_(True)
-    for parameter in model.adaptation.parameters():
-        parameter.requires_grad_(True)
-    if not freeze_low:
-        for parameter in model.low.parameters():
+    if selected_slots is None:
+        for parameter in model.lin.parameters():
             parameter.requires_grad_(True)
+        for parameter in model.adaptation.parameters():
+            parameter.requires_grad_(True)
+        if not freeze_low:
+            for parameter in model.low.parameters():
+                parameter.requires_grad_(True)
+    else:
+        set_slotwise_trainable(model.lin, selected_slots)
+        set_slotwise_trainable(model.adaptation, selected_slots)
+        if not freeze_low:
+            set_slotwise_trainable(model.low, selected_slots)
     stage2_parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer2 = torch.optim.AdamW(
         stage2_parameters, lr=cfg.lr_high_adam, weight_decay=cfg.weight_decay
@@ -782,7 +816,7 @@ def train_multifidelity_component(
             loss_real, _ = _representation_loss(
                 out_high_r,
                 target_r,
-                mask_r,
+                _selected_slot_mask(mask_r, selected_slots),
                 mean_real,
                 std_real,
                 target_names,
@@ -798,7 +832,7 @@ def train_multifidelity_component(
                 loss_sim, _ = _representation_loss(
                     out_low_s,
                     target_s,
-                    mask_s,
+                    _selected_slot_mask(mask_s, selected_slots),
                     mean_sim,
                     std_sim,
                     target_names,
@@ -817,7 +851,8 @@ def train_multifidelity_component(
         sim_loss = total_sim / max(count, 1)
         combined_loss = total_combined / max(count, 1)
         val_loss, _ = _eval_model(
-            high_view, real_val_dl, device, mean_real, std_real, target_names
+            high_view, real_val_dl, device, mean_real, std_real, target_names,
+            selected_slots=selected_slots,
         )
         raw_metric = (
             real_loss
