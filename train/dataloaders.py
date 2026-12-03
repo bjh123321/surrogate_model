@@ -835,6 +835,22 @@ def build_dataloaders(sim_parsed: List[ParsedRow], real_parsed: List[ParsedRow],
         raise RuntimeError("No valid simulation training rows remain after filtering")
     if not real_train:
         raise RuntimeError("No valid real training rows remain after filtering")
+    selected_slots = tuple(getattr(cfg, "selected_slots", ()) or ())
+    for slot_number in selected_slots:
+        slot_index = int(slot_number) - 1
+        sim_count = sum(
+            1 for row in sim_train
+            if len(row.mask) > slot_index and float(row.mask[slot_index]) > 0.5
+        )
+        real_count = sum(
+            1 for row in real_train
+            if len(row.mask) > slot_index and float(row.mask[slot_index]) > 0.5
+        )
+        if sim_count == 0 or real_count == 0:
+            raise RuntimeError(
+                "Selected Slot {} has no usable training labels after filtering "
+                "(simulation={}, real={})".format(slot_number, sim_count, real_count)
+            )
 
     # Both fidelities use the simulation input coordinates.  Save that shared
     # transform under both fidelity-specific names so the artifact inventory is
