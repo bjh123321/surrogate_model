@@ -573,6 +573,8 @@ def _train_component_worker(task: dict) -> dict:
             args=task["args"],
             dataset_metadata=task["dataset_metadata"],
             component=task["component"],
+            selected_slots=task.get("selected_slots"),
+            parent_component_dir=task.get("parent_component_dir"),
         )
         return {
             "ok": True,
