@@ -697,6 +697,81 @@ def split_single_fidelity_rows(
     return real_parsed, [], "disabled"
 
 
+def _inherit_slot_correction_normalizers(
+    cfg: Config,
+    out_dir: Path,
+    in_norm_sim: Normalizer,
+    out_norm_sim: Normalizer,
+    in_norm_real: Normalizer,
+    out_norm_real: Normalizer,
+):
+    """Keep parent transforms fixed and refresh support only for selected slots."""
+    parent_dir = getattr(cfg, "parent_component_dir", None)
+    selected_slots = tuple(getattr(cfg, "selected_slots", ()) or ())
+    if not parent_dir or not selected_slots:
+        return in_norm_sim, out_norm_sim, in_norm_real, out_norm_real
+
+    parent_dir = Path(parent_dir)
+    required = {
+        "input_sim": parent_dir / "Normalizer_Input_Sim.pth",
+        "output_sim": parent_dir / "Normalizer_Output_Sim.pth",
+        "input_real": parent_dir / "Normalizer_Input_Real.pth",
+        "output_real": parent_dir / "Normalizer_Output_Real.pth",
+    }
+    missing = [str(path) for path in required.values() if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Slot-only correction requires all parent normalizers: {}".format(missing)
+        )
+
+    parent_input_sim = Normalizer.load(required["input_sim"])
+    parent_output_sim = Normalizer.load(required["output_sim"])
+    parent_input_real = Normalizer.load(required["input_real"])
+    parent_output_real = Normalizer.load(required["output_real"])
+    if tuple(parent_output_sim.target_names()) != tuple(out_norm_sim.target_names()):
+        raise RuntimeError("Parent simulation output normalizer target names do not match")
+    if tuple(parent_output_real.target_names()) != tuple(out_norm_real.target_names()):
+        raise RuntimeError("Parent real output normalizer target names do not match")
+
+    old_support = dict(parent_output_real.support or {})
+    new_support = dict(out_norm_real.support or {})
+    old_slots = list(old_support.get("slots", []))
+    new_slots = list(new_support.get("slots", []))
+    if len(old_slots) != int(cfg.K_max) or len(new_slots) != int(cfg.K_max):
+        raise RuntimeError("Parent/current slot-support metadata must contain all slots")
+    selected_indices = {int(value) - 1 for value in selected_slots}
+    merged_slots = [
+        dict(new_slots[index] if index in selected_indices else old_slots[index])
+        for index in range(int(cfg.K_max))
+    ]
+    merged_support = dict(old_support)
+    merged_support.update({
+        key: value for key, value in new_support.items() if key != "slots"
+    })
+    merged_support["slots"] = merged_slots
+    merged_support["slot_update"] = {
+        "selected_slots": sorted(int(value) for value in selected_slots),
+        "preserved_slots": sorted(
+            index + 1 for index in range(int(cfg.K_max)) if index not in selected_indices
+        ),
+    }
+    parent_output_real.support = merged_support
+    cfg._slot_support_metadata = merged_support
+    cfg._damping_slope_limits = [
+        float(item.get("slope_limit", 0.03)) for item in merged_slots
+    ]
+    atomic_write_json(Path(out_dir) / "slot_support.json", merged_support)
+
+    # Preserve the exact parent transforms: otherwise unchanged slot weights
+    # would receive a different coordinate system at inference time.
+    return (
+        parent_input_sim,
+        parent_output_sim,
+        parent_input_real,
+        parent_output_real,
+    )
+
+
 def build_dataloaders(sim_parsed: List[ParsedRow], real_parsed: List[ParsedRow], cfg: Config,
                       kfold: int, fold_idx: int, device: torch.device, out_dir: Path):
     use_val_split = bool(getattr(cfg, "use_val_split", False))
@@ -768,14 +843,20 @@ def build_dataloaders(sim_parsed: List[ParsedRow], real_parsed: List[ParsedRow],
     # different offsets and scales.
     in_norm_sim = compute_input_normalizer_sim(sim_train)
     out_norm_sim = _output_normalizer(sim_train, cfg)
-    if is_main_process():
-        in_norm_sim.save(out_dir / "Normalizer_Input_Sim.pth")
-        out_norm_sim.save(out_dir / "Normalizer_Output_Sim.pth")
-
     in_norm_real = in_norm_sim
     out_norm_real = _output_normalizer(real_train, cfg)
     _attach_and_write_slot_support(out_norm_real, real_train, real_val, cfg, out_dir)
+    (
+        in_norm_sim,
+        out_norm_sim,
+        in_norm_real,
+        out_norm_real,
+    ) = _inherit_slot_correction_normalizers(
+        cfg, out_dir, in_norm_sim, out_norm_sim, in_norm_real, out_norm_real
+    )
     if is_main_process():
+        in_norm_sim.save(out_dir / "Normalizer_Input_Sim.pth")
+        out_norm_sim.save(out_dir / "Normalizer_Output_Sim.pth")
         in_norm_real.save(out_dir / "Normalizer_Input_Real.pth")
         out_norm_real.save(out_dir / "Normalizer_Output_Real.pth")
 
