@@ -87,6 +87,18 @@ def _path_from_ini(cp: configparser.ConfigParser, paths_ini_path: Path, section:
         raise KeyError(f"{paths_ini_path} is missing [{section}] / {key}") from None
 
 
+def _resolve_slot_selection(values) -> Optional[List[int]]:
+    if values is None:
+        return None
+    selected = sorted({slot for group in values for slot in group})
+    invalid = [slot for slot in selected if slot not in (1, 2, 3)]
+    if invalid:
+        raise ValueError("Slot numbers must be 1, 2, or 3; invalid: {}".format(invalid))
+    if not selected:
+        raise ValueError("--slot requires at least one slot number")
+    return selected
+
+
 def _parse_int_list(raw: str) -> List[int]:
     values = [int(part.strip()) for part in str(raw).replace(";", ",").split(",") if part.strip()]
     if not values:
@@ -696,14 +708,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "channel",
     )
     selected_components = _resolve_component_selection(args.component)
-    selected_slots = None
-    if args.slot is not None:
-        selected_slots = sorted({slot for group in args.slot for slot in group})
-        invalid_slots = [slot for slot in selected_slots if slot not in (1, 2, 3)]
-        if invalid_slots:
-            raise ValueError("Slot numbers must be 1, 2, or 3; invalid: {}".format(invalid_slots))
-        if not selected_slots:
-            raise ValueError("--slot requires at least one slot number")
+    selected_slots = _resolve_slot_selection(args.slot)
     components_to_train = tuple(
         component
         for component in FDR_COMPONENT_TARGETS
@@ -766,6 +771,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not combo_sim_rows:
                 raise RuntimeError("No simulation data is available for this combination")
             fidelity_mode = "multifidelity" if combo_rows else "sim_only"
+            if selected_slots is not None and not combo_rows:
+                raise RuntimeError("Slot-only correction requires real correction rows for the selected excitation/channel")
             prediction_output = "high" if combo_rows else "low"
 
             if fidelity_mode == "sim_only":
