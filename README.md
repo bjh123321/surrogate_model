@@ -214,8 +214,12 @@ parameters above do not change that workbook or CG extraction.
 ```bash
 python -m surrogate_model.cli.train_incremental --component damping
 python -m surrogate_model.cli.train_incremental --component damping --excitation PW_FDC --channel LHT1
+python -m surrogate_model.cli.train_incremental --component damping --excitation FXD_DC --channel LVT1 --slot 2
+python -m surrogate_model.cli.train_incremental --component frequency,damping --excitation FXD_DC --channel LVT1 --slots 1,3
 python -m surrogate_model.cli.train_incremental --excitation FXD_DC,FXD_FDC --parallel_workers 8 --num_workers 0
 ```
+
+`--slot` (or `--slots`) accepts one-based slot numbers `1`, `2`, and `3`; repeat the option or pass a comma/semicolon-separated list. When specified, the selected component(s) for each selected excitation/channel are trained only for those slots. The parent checkpoint must be an independent-slot multifidelity checkpoint. Shared embeddings, unselected slots, unselected components and unselected excitation/channel bundles are inherited. Parent input/output normalizers are reused so unchanged slots retain the same prediction coordinates. A selected slot must have usable simulation and real training labels after filtering. Without `--slot`, the existing all-slot correction behavior is unchanged.
 
 Correction always performs a full retrain from the merged historical and correction
 dataset; it does not fine-tune parent weights. Selected component directories replace
