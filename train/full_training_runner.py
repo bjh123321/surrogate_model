@@ -130,6 +130,7 @@ def _training_values(cfg, args) -> dict:
             "action": "mask_entire_slot_for_all_fdr_components",
             "log_file": "damping_slot_filter.log",
         },
+        "selected_slots": list(getattr(cfg, "selected_slots", []) or []),
         "multifidelity": {
             "real_loss_weight_stage2": float(
                 getattr(cfg, "multifidelity_real_loss_weight", 1.0)
@@ -168,10 +169,11 @@ def build_checkpoint_metadata(*, model_version: str, dataset_metadata: Mapping) 
             else "fixed_fdr_multifidelity"
         ),
         "training_mode": training_mode,
-        "initialization_mode": "random",
+        "initialization_mode": str(dataset_metadata.get("slot_initialization", "random")),
         "model_version": model_version,
         "parent_model_version": dataset_metadata.get("parent_model_version"),
-        "parent_checkpoint_used_for_weights": False,
+        "parent_checkpoint_used_for_weights": bool(dataset_metadata.get("selected_slots")),
+        "selected_slots": dataset_metadata.get("selected_slots"),
         "use_lora": False,
         "model_type": "TargetMultifidelityMFDNN",
         "target_component": str(dataset_metadata.get("target_component", "")),
@@ -260,8 +262,9 @@ def write_training_config(
             )
         ),
         "initialization": {
-            "mode": "random",
-            "parent_checkpoint_used_for_weights": False,
+            "mode": str(dataset_metadata.get("slot_initialization", "random")),
+            "parent_checkpoint_used_for_weights": bool(dataset_metadata.get("selected_slots")),
+            "selected_slots": dataset_metadata.get("selected_slots"),
         },
         "dataset": {
             "manifest": str(dataset_metadata.get("dataset_manifest_path", "dataset_manifest.json")),
