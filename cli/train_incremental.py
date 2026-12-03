@@ -369,6 +369,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--history_dataset", type=str, default=None)
     parser.add_argument(
+        "--slot", "--slots", action="append", type=_parse_int_list, default=None,
+        help="Retrain only selected one-based slot networks (1, 2, 3); repeat or comma-separate.",
+    )
+    parser.add_argument(
         "--excitation",
         "--excitations",
         action="append",
@@ -692,6 +696,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "channel",
     )
     selected_components = _resolve_component_selection(args.component)
+    selected_slots = None
+    if args.slot is not None:
+        selected_slots = sorted({slot for group in args.slot for slot in group})
+        invalid_slots = [slot for slot in selected_slots if slot not in (1, 2, 3)]
+        if invalid_slots:
+            raise ValueError("Slot numbers must be 1, 2, or 3; invalid: {}".format(invalid_slots))
+        if not selected_slots:
+            raise ValueError("--slot requires at least one slot number")
     components_to_train = tuple(
         component
         for component in FDR_COMPONENT_TARGETS
@@ -829,6 +841,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "replaced_group_keys": [list(key) for key in merge_info["replaced_group_keys"]],
                 "added_group_keys": [list(key) for key in merge_info["added_group_keys"]],
                 "selected_components": list(components_to_train),
+                "selected_slots": selected_slots,
                 "target_names": target_names,
             }
             combination_states[key] = {
@@ -863,6 +876,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "excitation_id": excitation_id,
                         "channel_id": channel_id,
                         "component": component,
+                        "selected_slots": selected_slots,
+                        "parent_component_dir": str(final_dir / component) if selected_slots else None,
                     }
                 )
         except Exception as exc:
