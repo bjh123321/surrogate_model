@@ -44,6 +44,16 @@ def test_slot_selector_rejects_invalid_values():
             raise AssertionError("invalid slot selector accepted: {}".format(value))
 
 
+def test_slot_trainability_is_isolated_to_selected_slot():
+    model = TargetMultifidelityMFDNN(_config())
+    from surrogate_model.models.blocks import set_slotwise_trainable
+    for group in (model.low, model.lin, model.adaptation):
+        set_slotwise_trainable(group, [2])
+        for slot_index, slot in enumerate(group.slots):
+            expected = slot_index == 1
+            assert all(parameter.requires_grad == expected for parameter in slot.parameters())
+
+
 def test_selected_slot_initialization_preserves_other_slots_and_checkpoint_compatibility():
     torch.manual_seed(11)
     parent = TargetMultifidelityMFDNN(_config()).eval()
