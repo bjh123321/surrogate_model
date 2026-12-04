@@ -132,7 +132,7 @@ def prepare_sim_dataset(user_input_path: Path, output_dir: Path = None) -> Path:
     user_input_path = Path(user_input_path)
     lines = user_input_path.read_text(encoding="utf-8-sig").splitlines()
     if len(lines) < 4 or not lines[0].strip() or not lines[3].strip():
-        raise ValueError("GENERATION/user_input.dat requires a simulation folder name on line 4")
+        raise ValueError("GENERATION/user_input.dat requires a simulation batch folder name on line 4")
     ini_path = Path(lines[0].strip()).expanduser()
     if not ini_path.is_absolute():
         ini_path = user_input_path.parent / ini_path
