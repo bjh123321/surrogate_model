@@ -16,7 +16,7 @@ class SimulationDatasetTests(unittest.TestCase):
         source = root / "sensor" / ("SAMPLE_FOR_XGD" + suffix)
         source.mkdir(parents=True)
         generation = root / "exe" / "GENERATION"
-        generation.mkdir(parents=True)
+        generation.mkdir(parents=True, exist_ok=True)
         workbook = root / "ChnTableHeader.xlsx"
         book = Workbook()
         book.active.append(["表头（机载）", "相关激励位置"])
