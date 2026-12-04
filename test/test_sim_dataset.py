@@ -33,6 +33,38 @@ class SimulationDatasetTests(unittest.TestCase):
         raw.write_text(row * sim.SAMPLES + "invalid ignored tail\n", encoding="utf-8")
         return task, raw, workbook, ini
 
+    def setup_batch_files(self, root, batch_name, count=3):
+        sensor_root = root / "sensor"
+        source = sensor_root / batch_name / "SAMPLE_FOR_XGD"
+        source.mkdir(parents=True)
+        generation = root / "exe" / "GENERATION"
+        generation.mkdir(parents=True)
+        workbook = root / "ChnTableHeader.xlsx"
+        book = Workbook()
+        book.active.append(["表头（机载）", "相关激励位置"])
+        book.active.append(["TIME", ""])
+        book.active.append(["B", "FXD类"])
+        book.active.append(["A", "PW类"])
+        book.save(str(workbook))
+        ini = root / "global.ini"
+        ini.write_text(
+            "[SensorMap]\\npath_sensormap={}\\n"
+            "[EXE_XGD]\\npath_exe_xgd={}\\n"
+            "[CurChannelDetailFile]\\npath_curchanneldetailfile={}\\n".format(
+                sensor_root, generation.parent, workbook
+            ),
+            encoding="utf-8",
+        )
+        task = generation / "user_input.dat"
+        task.write_text(
+            "{}\\nmodel\\nreal_list.txt\\n{}\\n".format(ini, batch_name),
+            encoding="utf-8",
+        )
+        raw = source / "FZ_FXD_DC_H0300_M029.dat"
+        row = " ".join(["0"] + [str(i + 1) for i in range(count)]) + "\\n"
+        raw.write_text(row * sim.SAMPLES + "invalid ignored tail\\n", encoding="utf-8")
+        return task, raw, workbook, ini
+
     @staticmethod
     def fake_rows(path, values):
         return ["3 .29 1 {} -1 100 2 0 nan nan nan nan nan nan nan nan".format(i)
@@ -198,6 +230,50 @@ class SimulationDatasetTests(unittest.TestCase):
         self.assertEqual(oe.call_args[1]["model_order"], (30, 8))
         np.testing.assert_array_equal(oe.call_args[0][0], sim.sweep_signal())
 
+
+    def test_chn_table_header_batches_map_to_independent_datasets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            expected = (
+                ("ChnTableHeader", "sim_dataset"),
+                ("ChnTableHeader_1", "sim_dataset_1"),
+                ("ChnTableHeader_2", "sim_dataset_2"),
+            )
+            outputs = []
+            for batch_name, dataset_name in expected:
+                with self.subTest(batch=batch_name):
+                    task, raw, _, _ = self.setup_batch_files(root, batch_name)
+                    with patch.object(sim, "extract_sim_rows", side_effect=self.fake_rows) as extract:
+                        dataset = sim.prepare_sim_dataset(task)
+                    self.assertEqual(dataset.name, dataset_name)
+                    self.assertEqual(extract.call_args[0][0], raw.resolve())
+                    self.assertTrue((dataset / sim.output_name(raw)).is_file())
+                    (dataset / "batch_marker.txt").write_text(batch_name, encoding="utf-8")
+                    outputs.append(dataset)
+
+            self.assertEqual(len({path.resolve() for path in outputs}), 3)
+            self.assertEqual(
+                [path.name for path in outputs],
+                ["sim_dataset", "sim_dataset_1", "sim_dataset_2"],
+            )
+            self.assertEqual(
+                [(path / "batch_marker.txt").read_text(encoding="utf-8") for path in outputs],
+                ["ChnTableHeader", "ChnTableHeader_1", "ChnTableHeader_2"],
+            )
+
+    def test_batch_selection_does_not_read_neighboring_batches(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            task, raw, _, _ = self.setup_batch_files(root, "ChnTableHeader_1")
+            with patch.object(sim, "extract_sim_rows", side_effect=self.fake_rows) as extract:
+                dataset = sim.prepare_sim_dataset(task)
+            self.assertEqual(dataset.name, "sim_dataset_1")
+            self.assertEqual(extract.call_count, 1)
+            self.assertEqual(extract.call_args[0][0], raw.resolve())
+            self.assertEqual(
+                extract.call_args[0][0].parent,
+                root / "sensor" / "ChnTableHeader_1" / "SAMPLE_FOR_XGD",
+            )
 
 if __name__ == "__main__":
     unittest.main()
