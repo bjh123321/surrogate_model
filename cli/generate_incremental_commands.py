@@ -216,10 +216,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--train-task-file",
-        required=True,
+        default=None,
         help=(
-            "Existing four-line user_input.dat consumed by train_incremental.py. "
-            "Its selected-CG list controls which real correction files are used."
+            "Optional four-line user_input.dat for train_incremental.py. "
+            "Defaults to cli/user_input.dat; its selected-CG list controls the "
+            "real correction files used."
         ),
     )
     return parser
@@ -228,7 +229,12 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parser().parse_args(argv)
     commands = collect_slot_failures(Path(args.error_dir))
-    lines = format_train_commands(commands, Path(args.train_task_file))
+    task_file = (
+        Path(args.train_task_file).expanduser()
+        if args.train_task_file
+        else get_exe_dir() / "user_input.dat"
+    )
+    lines = format_train_commands(commands, task_file)
     if not commands:
         print("没有发现需要校正的 FXD 槽位/组件。")
         return 0
