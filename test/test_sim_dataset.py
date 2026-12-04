@@ -48,21 +48,21 @@ class SimulationDatasetTests(unittest.TestCase):
         book.save(str(workbook))
         ini = root / "global.ini"
         ini.write_text(
-            "[SensorMap]\\npath_sensormap={}\\n"
-            "[EXE_XGD]\\npath_exe_xgd={}\\n"
-            "[CurChannelDetailFile]\\npath_curchanneldetailfile={}\\n".format(
+            "[SensorMap]\npath_sensormap={}\n"
+            "[EXE_XGD]\npath_exe_xgd={}\n"
+            "[CurChannelDetailFile]\npath_curchanneldetailfile={}\n".format(
                 sensor_root, generation.parent, workbook
             ),
             encoding="utf-8",
         )
         task = generation / "user_input.dat"
         task.write_text(
-            "{}\\nmodel\\nreal_list.txt\\n{}\\n".format(ini, batch_name),
+            "{}\nmodel\nreal_list.txt\n{}\n".format(ini, batch_name),
             encoding="utf-8",
         )
         raw = source / "FZ_FXD_DC_H0300_M029.dat"
-        row = " ".join(["0"] + [str(i + 1) for i in range(count)]) + "\\n"
-        raw.write_text(row * sim.SAMPLES + "invalid ignored tail\\n", encoding="utf-8")
+        row = " ".join(["0"] + [str(i + 1) for i in range(count)]) + "\n"
+        raw.write_text(row * sim.SAMPLES + "invalid ignored tail\n", encoding="utf-8")
         return task, raw, workbook, ini
 
     @staticmethod
