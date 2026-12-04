@@ -52,14 +52,17 @@ def test_error_rows_generate_component_and_slot_specific_tasks(tmp_path):
     }
 
     assert (
-        "FXD_FDC", "LVT1",
-        ("frequency", "damping", "residue_magnitude", "residue_phase"),
-        (1, 2),
+        "FXD_FDC", "LVT1", ("damping",), (1,)
     ) in by_key
     assert (
-        "FXD_FDC", "LVT2",
-        ("frequency", "damping"),
-        (1, 3),
+        "FXD_FDC", "LVT1",
+        ("frequency", "residue_magnitude", "residue_phase"), (2,)
+    ) in by_key
+    assert (
+        "FXD_FDC", "LVT2", ("frequency",), (1,)
+    ) in by_key
+    assert (
+        "FXD_FDC", "LVT2", ("damping",), (3,)
     ) in by_key
     assert (
         "FXD_FDC", "RVT1",
@@ -71,15 +74,20 @@ def test_error_rows_generate_component_and_slot_specific_tasks(tmp_path):
     ) in by_key
 
     # Values equal to a threshold and NaN values do not trigger correction.
-    lvt1 = by_key[
+    lvt1_damping = by_key[("FXD_FDC", "LVT1", ("damping",), (1,))]
+    lvt1_fa = by_key[
         (
             "FXD_FDC", "LVT1",
-            ("frequency", "damping", "residue_magnitude", "residue_phase"),
-            (1, 2),
+            ("frequency", "residue_magnitude", "residue_phase"), (2,)
         )
     ]
-    assert any(item[2] == "G" and item[3] == 51.0 for item in lvt1["slot_details"][1])
-    assert not any(item[2] == "G" and item[3] == 50.0 for item in lvt1["slot_details"][2])
+    assert any(
+        item[2] == "G" and item[3] == 51.0
+        for item in lvt1_damping["slot_details"][1]
+    )
+    assert not any(
+        item[2] == "G" for item in lvt1_fa["slot_details"][2]
+    )
 
 
 def test_commands_use_existing_incremental_cli_selectors(tmp_path):
