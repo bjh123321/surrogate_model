@@ -251,3 +251,35 @@ python -m surrogate_model.test.Predict_user --prediction_damping_min 2 --predict
 python -m surrogate_model.test.Predict_user --prediction_damping_min none
 ```
 
+## Generate incremental commands from ERROR results
+
+After the ERROR_user program has written ERROR_VF, ERROR_VG, and ERROR_VA
+files, print the correction commands for the FXD excitation channels with:
+
+~~~powershell
+python -m surrogate_model.cli.generate_incremental_commands --error-dir "path\to\ERROR_PR_XGD"
+~~~
+
+The generator reads only fixed-height Mach-scan files named
+ERROR_VF_Hxxxx_FXD_FDC.dat, ERROR_VG_Hxxxx_FXD_FDC.dat,
+ERROR_VA_Hxxxx_FXD_FDC.dat (and the corresponding FXD_DC files).
+It checks the 12 FXD channels LVT1-LVT4, LRY, LRY1, RVT1-RVT4,
+RRY, and RRY1. err1, err2, and err3 map to Slots 1, 2, and 3.
+Frequency errors strictly above 10% select frequency; damping errors
+strictly above 50% select damping; response-amplitude errors strictly above
+50% select both residue_magnitude and residue_phase. Blank, NaN, infinite,
+or non-numeric slot errors are ignored. Values equal to the thresholds pass.
+
+The tool prints commands only; it does not start training. It uses the existing
+cli/user_input.dat by default. Override that task file when needed:
+
+~~~powershell
+python -m surrogate_model.cli.generate_incremental_commands --error-dir "path\to\ERROR_PR_XGD" --train-task-file "path\to\correction_user_input.dat"
+~~~
+
+Each printed command calls the existing train_incremental CLI and specifies
+the excitation, channel, component(s), and slot(s). The ERROR rows' height and
+Mach values are retained in comments for traceability. The generator does not
+add a Mach filter to train_incremental: the existing four-line task file and
+its selected-CG list continue to determine which real correction data are used.
+
