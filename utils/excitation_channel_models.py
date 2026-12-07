@@ -301,10 +301,51 @@ def copy_parent_model_directories_remapped(
         copied_item["channel_id"] = target_key[1]
         copied_item["channel_name"] = channel_name_value
         copied_item["relative_dir"] = new_relative
+
+        # Corrected component checkpoints are stored in FixNN and referenced
+        # directly by models_manifest.json.  Copy those persistent component
+        # directories as well as the ordinary inherited combination directory.
+        old_fix_relative = "FixNN/{}/{}".format(
+            old_excitation_value, channel_name_value
+        )
+        new_fix_relative = "FixNN/{}/{}".format(
+            excitation_name(target_key[0]), channel_name_value
+        )
         for component_entry in copied_item.get("components", {}).values():
+            old_checkpoint = component_entry.get("checkpoint")
+            old_component_relative = (
+                Path(str(old_checkpoint)).parent.as_posix()
+                if old_checkpoint else ""
+            )
             for key, value in list(component_entry.items()):
-                if isinstance(value, str) and value.startswith(old_relative + "/"):
+                if not isinstance(value, str):
+                    continue
+                if value.startswith(old_relative + "/"):
                     component_entry[key] = new_relative + value[len(old_relative):]
+                elif value.startswith(old_fix_relative + "/"):
+                    component_entry[key] = new_fix_relative + value[len(old_fix_relative):]
+
+            if old_component_relative and not (
+                old_component_relative == old_relative
+                or old_component_relative.startswith(old_relative + "/")
+            ):
+                new_checkpoint = component_entry.get("checkpoint")
+                new_component_relative = (
+                    Path(str(new_checkpoint)).parent.as_posix()
+                    if new_checkpoint else ""
+                )
+                source_component = Path(parent_version_dir) / old_component_relative
+                destination_component = Path(new_version_dir) / new_component_relative
+                if not source_component.is_dir():
+                    raise FileNotFoundError(
+                        "Parent FixNN component directory is missing: {}".format(
+                            source_component
+                        )
+                    )
+                if not destination_component.exists():
+                    destination_component.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(source_component, destination_component)
+
         copied_item["status"] = "inherited"
         copied_item["source_model_version"] = str(
             parent_inventory.get("model_version", "")
