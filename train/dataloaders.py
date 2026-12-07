@@ -45,6 +45,7 @@ def _output_normalizer(parsed: List[ParsedRow], cfg: Config):
         target_transforms=transforms,
     )
 
+
 def _incremental_normalizer(cfg: Config, name: str, fallback: Normalizer) -> Normalizer:
     paths = dict(getattr(cfg, "_incremental_parent_normalizers", {}) or {})
     raw_path = paths.get(name)
