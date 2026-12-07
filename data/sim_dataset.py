@@ -137,20 +137,41 @@ def prepare_sim_dataset(user_input_path: Path, output_dir: Path = None) -> Path:
     if not ini_path.is_absolute():
         ini_path = user_input_path.parent / ini_path
     source_name = lines[3].strip()
-    if not re.fullmatch(r"SAMPLE_FOR_XGD(?:_[^/\\:]+)?", source_name, flags=re.IGNORECASE):
-        raise ValueError(
-            "GENERATION/user_input.dat line 4 must be a folder name such as "
-            "SAMPLE_FOR_XGD or SAMPLE_FOR_XGD_20261025, not a path"
-        )
     sensor_root = ini_directory(ini_path, "SensorMap")
-    source = (sensor_root / source_name).resolve()
+
+    # Select a batch by its parent folder:
+    #   ChnTableHeader/SAMPLE_FOR_XGD -> sim_dataset
+    #   ChnTableHeader_1/SAMPLE_FOR_XGD -> sim_dataset_1
+    #   ChnTableHeader_2/SAMPLE_FOR_XGD -> sim_dataset_2
+    # Keep the legacy direct SAMPLE_FOR_XGD selection for existing projects.
+    batch_match = re.fullmatch(
+        r"ChnTableHeader(?:_(\\d+))?",
+        source_name,
+        flags=re.IGNORECASE,
+    )
+    legacy_match = re.fullmatch(
+        r"SAMPLE_FOR_XGD(?:_[^/\\\\:]+)?",
+        source_name,
+        flags=re.IGNORECASE,
+    )
+    if batch_match:
+        batch_suffix = batch_match.group(1) or ""
+        source = (sensor_root / source_name / "SAMPLE_FOR_XGD").resolve()
+        dataset_name = "sim_dataset" + ("_" + batch_suffix if batch_suffix else "")
+    elif legacy_match:
+        source = (sensor_root / source_name).resolve()
+        dataset_name = "sim_dataset" + source_name[len("SAMPLE_FOR_XGD"):]
+    else:
+        raise ValueError(
+            "GENERATION/user_input.dat line 4 must be a batch folder name "
+            "(ChnTableHeader, ChnTableHeader_1, ...) or a legacy SAMPLE_FOR_XGD folder name"
+        )
+
     try:
         source.relative_to(sensor_root)
     except ValueError:
         raise ValueError("Simulation source must be inside configured SensorMap: {}".format(sensor_root))
-    destination = Path(output_dir or user_input_path.parent) / (
-        "sim_dataset" + source_name[len("SAMPLE_FOR_XGD"):]
-    )
+    destination = Path(output_dir or user_input_path.parent) / dataset_name
     # A selected existing dataset is authoritative; never compare it with raw
     # responses or rebuild it because filenames, hashes, or channels differ.
     if destination.is_dir():
