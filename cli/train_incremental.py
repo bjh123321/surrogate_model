@@ -977,7 +977,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 }
                 dataset_metadata = {
                     "manifest": manifest,
-                    "dataset_manifest_path": "../../../dataset_manifest.json",
+                    "dataset_manifest_path": "../../../../dataset_manifest.json",
                     "training_mode": "slot_selective_incremental_correction",
                     "sim_dataset_fingerprint": sim_manifest["dataset_fingerprint"],
                     "fidelity_mode": fidelity_mode,
@@ -1062,18 +1062,42 @@ def main(argv: Optional[List[str]] = None) -> int:
         if state["finalized"]:
             return
         state["finalized"] = True
+        results = state["results"]
         failed_results = [
-            result
-            for result in state["results"].values()
-            if not result.get("ok")
+            result for result in results.values() if not result.get("ok")
         ]
-        training_dir = Path(state["training_dir"])
+        successful_components = {
+            component for component, result in results.items() if result.get("ok")
+        }
+
+        # Failed writes under FixNN must not replace the parent component that
+        # remains referenced by the inherited model inventory.
+        parent_entry = result_models[key]
+        for result in failed_results:
+            component = str(result["component"])
+            parent_component = parent_entry.get("components", {}).get(component, {})
+            parent_checkpoint = str(parent_component.get("checkpoint", ""))
+            parent_component_relative = (
+                Path(parent_checkpoint).parent.as_posix() if parent_checkpoint else ""
+            )
+            failed_dir = Path(state["fix_combo_dir"]) / component
+            if parent_component_relative.startswith("FixNN/"):
+                source = base_version_dir / parent_component_relative
+                if failed_dir.exists():
+                    shutil.rmtree(failed_dir)
+                if source.is_dir():
+                    failed_dir.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(source, failed_dir)
+            elif failed_dir.exists():
+                shutil.rmtree(failed_dir)
+
         if failed_results:
-            if training_dir.exists():
-                shutil.rmtree(training_dir)
             details = "; ".join(
-                f"{result['component']}: {result.get('error_type', 'WorkerError')}: "
-                f"{result.get('error', 'unknown worker failure')}"
+                "{}: {}: {}".format(
+                    result["component"],
+                    result.get("error_type", "WorkerError"),
+                    result.get("error", "unknown worker failure"),
+                )
                 for result in failed_results
             )
             failures.append(
@@ -1082,73 +1106,68 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "excitation_name": excitation_name(key[0]),
                     "channel_id": key[1],
                     "components": [result["component"] for result in failed_results],
+                    "selected_slots": {
+                        component: [slot + 1 for slot in state["component_slots"][component]]
+                        for component in state["component_slots"]
+                    },
                     "row_count": state["row_count"],
                     "error_type": "ComponentTrainingError",
                     "error": details,
                     "traceback": "\n".join(
                         result.get("traceback", "") for result in failed_results
                     ),
-                    "parent_model_retained": key in result_models,
+                    "parent_model_retained": True,
                 }
             )
             print(
-                f"[CORRECTION-FAIL] {state['label']}: {details}; "
-                f"parent_retained={key in result_models}",
+                "[CORRECTION-PARTIAL] {} successful={} failed={}".format(
+                    state["label"],
+                    sorted(successful_components),
+                    [result["component"] for result in failed_results],
+                ),
                 flush=True,
             )
+
+        if not successful_components:
             return
 
-        try:
-            _replace_selected_component_directories(
-                training_dir, state["final_dir"], state["components"]
+        updated_item = model_entry(
+            excitation_id=key[0],
+            channel_id=key[1],
+            row_count=state["row_count"],
+            status="corrected",
+            source_model_version=base_model_version,
+            fidelity_mode=state["fidelity_mode"],
+            prediction_output=state["prediction_output"],
+            sim_row_count=state["sim_row_count"],
+            real_row_count=state["real_row_count"],
+        )
+        updated_item["relative_dir"] = parent_entry["relative_dir"]
+        for component in FDR_COMPONENT_TARGETS:
+            if component not in successful_components:
+                updated_item["components"][component] = copy.deepcopy(
+                    parent_entry["components"][component]
+                )
+                continue
+            component_entry = updated_item["components"][component]
+            fix_component_relative = "{}/{}".format(
+                state["fix_combo_relative"], component
             )
-            if training_dir.exists():
-                shutil.rmtree(training_dir)
+            _set_fixnn_component_paths(
+                component_entry, fix_component_relative
+            )
+            component_entry["fidelity_mode"] = state["fidelity_mode"]
+            component_entry["prediction_output"] = state["prediction_output"]
 
-            # A copied parent bundle remains complete after partial replacement.
-            # A brand-new combination is deployable only after all four components.
-            if state["has_parent"] or set(state["components"]) == set(FDR_COMPONENT_TARGETS):
-                result_models[key] = model_entry(
-                    excitation_id=key[0],
-                    channel_id=key[1],
-                    row_count=state["row_count"],
-                    status="corrected",
-                    source_model_version=base_model_version,
-                    fidelity_mode=state["fidelity_mode"],
-                    prediction_output=state["prediction_output"],
-                    sim_row_count=state["sim_row_count"],
-                    real_row_count=state["real_row_count"],
-                )
-                print(f"[CORRECTION-OK] {state['label']}", flush=True)
-            else:
-                result_models.pop(key, None)
-                print(
-                    f"[MODEL-INCOMPLETE] {state['label']}: trained "
-                    f"{list(state['components'])} but no parent bundle supplies the "
-                    "unselected components; omitted from models_manifest.json",
-                    flush=True,
-                )
-        except Exception as exc:
-            if training_dir.exists():
-                shutil.rmtree(training_dir)
-            failures.append(
-                {
-                    "excitation_id": key[0],
-                    "excitation_name": excitation_name(key[0]),
-                    "channel_id": key[1],
-                    "components": list(state["components"]),
-                    "row_count": state["row_count"],
-                    "error_type": type(exc).__name__,
-                    "error": str(exc),
-                    "traceback": traceback.format_exc(),
-                    "parent_model_retained": key in result_models,
-                }
-            )
-            print(
-                f"[CORRECTION-COMMIT-FAIL] {state['label']}: "
-                f"{type(exc).__name__}: {exc}",
-                flush=True,
-            )
+        result_models[key] = updated_item
+        print(
+            "[CORRECTION-OK] {} components={} storage={}".format(
+                state["label"],
+                sorted(successful_components),
+                state["fix_combo_dir"],
+            ),
+            flush=True,
+        )
 
     write_incremental_inventory()
     print(
@@ -1172,7 +1191,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"{result.get('error', 'unknown worker failure')}",
                 flush=True,
             )
-        if len(state["results"]) == len(state["components"]):
+        if len(state["results"]) == len(state["component_slots"]):
             finalize_combination(key)
             write_incremental_inventory()
         print(
@@ -1180,6 +1199,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"combinations={sum(item['finalized'] for item in combination_states.values())}/"
             f"{len(combination_states)}",
             flush=True,
+        )
+
+    if combination_states:
+        fixnn_records = []
+        for (excitation_id, channel_id), state in sorted(combination_states.items()):
+            for component, slots in sorted(state["component_slots"].items()):
+                result = state["results"].get(component, {})
+                fixnn_records.append(
+                    {
+                        "excitation": excitation_name(excitation_id),
+                        "channel": channel_name(channel_id),
+                        "component": component,
+                        "slots": [slot + 1 for slot in slots],
+                        "status": "trained" if result.get("ok") else "failed",
+                    }
+                )
+        atomic_write_json(
+            new_version_dir / "FixNN" / "selected_networks.json",
+            {
+                "parent_model_version": base_model_version,
+                "model_version": new_model_version,
+                "networks": fixnn_records,
+            },
         )
 
     write_incremental_inventory()
