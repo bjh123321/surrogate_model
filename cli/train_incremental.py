@@ -407,9 +407,7 @@ def _resolve_sim_dataset_path(paths_ini_path: Path) -> Path:
     return prepare_sim_dataset(generation_user_input(paths_ini_path))
 
 
-def _resolve_error_directory(
-    base_dir: Path, paths_ini_path: Path, cp: configparser.ConfigParser
-) -> Path:
+def _resolve_error_directory(base_dir: Path) -> Path:
     error_input_path = Path(base_dir).parent / "test" / "user_input_error.dat"
     if not error_input_path.is_file():
         raise FileNotFoundError(
@@ -422,6 +420,8 @@ def _resolve_error_directory(
             "test/user_input_error.dat must contain paths.ini and the prediction output folder name"
         )
     error_paths_ini = Path(error_lines[0]).expanduser()
+    if not error_paths_ini.is_absolute():
+        error_paths_ini = (error_input_path.parent / error_paths_ini).resolve()
     error_cp = configparser.ConfigParser()
     if not error_cp.read(error_paths_ini, encoding="utf-8"):
         raise FileNotFoundError(
@@ -577,7 +577,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         channel_names_present(raw_sim_rows, sim_source_names),
     )
     configure_channel_names(schema.channel_names)
-    error_dir = _resolve_error_directory(base_dir, paths_ini_path, cp)
+    error_dir = _resolve_error_directory(base_dir)
     if not error_dir.is_dir():
         raise FileNotFoundError(
             "ERROR_user.py output directory does not exist: {}".format(error_dir)
