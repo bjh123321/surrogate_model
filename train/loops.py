@@ -330,16 +330,6 @@ def _mask_selected_slots(mask, selected_slots):
     return mask * keep.unsqueeze(0)
 
 
-def _selected_slot_parameters(group, selected_slots):
-    if selected_slots is None or not hasattr(group, "slots"):
-        return list(group.parameters())
-    return [
-        parameter
-        for slot in selected_slots
-        for parameter in group.slots[int(slot)].parameters()
-    ]
-
-
 def _eval_model(
     model, dl, device, mean, std, target_names,
     eval_excitation_ids=None, selected_slots=None,
