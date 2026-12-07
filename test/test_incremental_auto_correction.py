@@ -160,8 +160,32 @@ def test_incremental_initialization_randomizes_only_selected_slot():
         assert any(selected_differences)
 
 
+def test_missing_parent_sim_only_combination_is_ignored_without_extra_error():
+    with TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        parent_dir = root / "M0.80"
+        new_dir = root / "M0.90"
+        parent_dir.mkdir()
+
+        # The main-branch channel-schema policy keeps simulation-only data in
+        # SIM and excludes it from REAL. An absent parent model entry is not
+        # itself an error and must not create a correction task.
+        copied, rebuild = copy_parent_model_directories_remapped(
+            parent_dir,
+            new_dir,
+            {"model_version": "M0.80", "models": []},
+            {"F1Z": {"channel_id": 0, "excitation_position": None}},
+        )
+        assert copied == []
+        assert rebuild == []
+
+        selection = {(0, 0): {"frequency": {0}}}
+        assert _filter_error_selection_by_real_slots(selection, []) == {}
+
+
 if __name__ == "__main__":
     test_error_files_select_component_slots_and_a_maps_to_both_residue_heads()
     test_fixnn_component_directory_is_inherited_and_manifest_path_is_preserved()
     test_incremental_initialization_randomizes_only_selected_slot()
+    test_missing_parent_sim_only_combination_is_ignored_without_extra_error()
     print("automatic ERROR selection, FixNN inheritance, and slot initialization: PASS")
