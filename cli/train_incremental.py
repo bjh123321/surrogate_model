@@ -7,7 +7,6 @@ import csv
 import math
 import multiprocessing as mp
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -26,7 +25,6 @@ from surrogate_model.data.normalizer import canonical_pole_target, canonical_res
 from surrogate_model.models.checkpoint_utils import restore_model_config_from_checkpoint
 from surrogate_model.cli.train import (
     _apply_component_training_cli,
-    _filter_combinations,
     _resolve_component_selection,
     _resolve_id_selection,
     _terminate_completed_windows_workers,
@@ -63,12 +61,9 @@ from surrogate_model.utils.excitation_channel_models import (
     EXCITATION_NAMES,
     FDR_COMPONENT_TARGETS,
     channel_name,
-    combination_dir,
-    combinations_in_rows,
     configure_channel_names,
     copy_parent_model_directories_remapped,
     excitation_name,
-    inventory_index,
     load_model_inventory,
     model_entry,
     write_model_inventory,
@@ -554,7 +549,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise FileNotFoundError(f"Parent model version does not exist: {base_version_dir}")
     validate_new_version_directory(base_version_dir, new_version_dir)
     parent_inventory = load_model_inventory(base_version_dir)
-    parent_models = inventory_index(parent_inventory)
     if args.device is None:
         args.device = "auto"
     args.kfold = 0
@@ -765,7 +759,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     atomic_write_json(new_version_dir / "sim_dataset_manifest.json", sim_manifest)
     save_channel_schema(schema, new_version_dir)
 
-    target_names = [name for names in FDR_COMPONENT_TARGETS.values() for name in names]
     current_channel_mapping = {
         item.name: {
             "channel_id": item.channel_id,
