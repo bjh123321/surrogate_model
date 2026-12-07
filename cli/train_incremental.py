@@ -417,14 +417,20 @@ def _resolve_error_directory(
         )
     with error_input_path.open("r", encoding="utf-8") as handle:
         error_lines = [line.strip() for line in handle]
-    if len(error_lines) < 2 or not error_lines[1]:
+    if len(error_lines) < 2 or not all(error_lines[:2]):
         raise ValueError(
             "test/user_input_error.dat must contain paths.ini and the prediction output folder name"
         )
+    error_paths_ini = Path(error_lines[0]).expanduser()
+    error_cp = configparser.ConfigParser()
+    if not error_cp.read(error_paths_ini, encoding="utf-8"):
+        raise FileNotFoundError(
+            "ERROR_user.py path configuration INI does not exist: {}".format(
+                error_paths_ini
+            )
+        )
     prediction_folder = error_lines[1]
-    prediction_root = _path_from_ini(cp, paths_ini_path, "PR_XGD")
-    if not prediction_root.is_absolute():
-        prediction_root = (paths_ini_path.parent / prediction_root).resolve()
+    prediction_root = _path_from_ini(error_cp, error_paths_ini, "PR_XGD")
     return prediction_root / prediction_folder / "ERROR_PR_XGD"
 
 
