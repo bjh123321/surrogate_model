@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import copy
 import configparser
+import csv
 import math
 import multiprocessing as mp
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -403,6 +405,116 @@ def _parser() -> argparse.ArgumentParser:
 
 def _resolve_sim_dataset_path(paths_ini_path: Path) -> Path:
     return prepare_sim_dataset(generation_user_input(paths_ini_path))
+
+
+def _resolve_error_directory(
+    base_dir: Path, paths_ini_path: Path, cp: configparser.ConfigParser
+) -> Path:
+    error_input_path = Path(base_dir).parent / "test" / "user_input_error.dat"
+    if not error_input_path.is_file():
+        raise FileNotFoundError(
+            "ERROR_user.py input file does not exist: {}".format(error_input_path)
+        )
+    with error_input_path.open("r", encoding="utf-8") as handle:
+        error_lines = [line.strip() for line in handle]
+    if len(error_lines) < 2 or not error_lines[1]:
+        raise ValueError(
+            "test/user_input_error.dat must contain paths.ini and the prediction output folder name"
+        )
+    prediction_folder = error_lines[1]
+    prediction_root = _path_from_ini(cp, paths_ini_path, "PR_XGD")
+    if not prediction_root.is_absolute():
+        prediction_root = (paths_ini_path.parent / prediction_root).resolve()
+    return prediction_root / prediction_folder / "ERROR_PR_XGD"
+
+
+def _read_error_selection(error_dir: Path, schema) -> Tuple[Dict[Tuple[int, int], Dict[str, set]], int]:
+    thresholds = {"VF": 10.0, "VG": 50.0, "VA": 50.0}
+    component_map = {
+        "VF": ("frequency",),
+        "VG": ("damping",),
+        "VA": ("residue_magnitude", "residue_phase"),
+    }
+    excitation_ids = {
+        name: int(identifier) for identifier, name in EXCITATION_NAMES.items()
+    }
+    selection: Dict[Tuple[int, int], Dict[str, set]] = {}
+    files = []
+    for scan_type in ("VF", "VG", "VA"):
+        files.extend(sorted(Path(error_dir).glob("ERROR_{}_*.dat".format(scan_type))))
+    for error_path in files:
+        parts = error_path.stem.split("_")
+        if len(parts) < 5 or parts[0].upper() != "ERROR":
+            continue
+        excitation_name_value = "_".join(parts[-2:]).upper()
+        excitation_id = excitation_ids.get(excitation_name_value)
+        if excitation_id is None:
+            continue
+        scan_type = parts[1].upper()
+        with error_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                channel_value = str(row.get("ch", "")).strip()
+                channel_id = schema.id_by_name.get(channel_value)
+                if channel_id is None:
+                    try:
+                        channel_id = int(float(channel_value))
+                    except (TypeError, ValueError):
+                        continue
+                if not 0 <= int(channel_id) < len(schema.channel_names):
+                    continue
+                for slot_index in range(3):
+                    try:
+                        error_value = float(row.get("err{}".format(slot_index + 1), ""))
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(error_value) or error_value <= thresholds[scan_type]:
+                        continue
+                    key = (int(excitation_id), int(channel_id))
+                    component_selection = selection.setdefault(key, {})
+                    for component in component_map[scan_type]:
+                        component_selection.setdefault(component, set()).add(slot_index)
+    return selection, len(files)
+
+
+def _filter_error_selection_by_real_slots(selection, correction_parsed):
+    available_slots: Dict[Tuple[int, int], set] = {}
+    for row in correction_parsed:
+        key = (int(row.exc_id), int(row.ch_id))
+        valid = available_slots.setdefault(key, set())
+        for slot_index, mask_value in enumerate(row.mask):
+            if float(mask_value) > 0.5:
+                valid.add(int(slot_index))
+    filtered: Dict[Tuple[int, int], Dict[str, set]] = {}
+    for key, components in selection.items():
+        valid_slots = available_slots.get(key, set())
+        for component, slots in components.items():
+            selected = set(slots) & valid_slots
+            if selected:
+                filtered.setdefault(key, {})[component] = selected
+    return filtered
+
+
+def _set_fixnn_component_paths(component_entry: dict, fix_component_dir: str) -> dict:
+    path_fields = (
+        "checkpoint",
+        "normalizer_input",
+        "normalizer_output",
+        "normalizer_input_sim",
+        "normalizer_output_sim",
+        "normalizer_input_real",
+        "normalizer_output_real",
+        "training_config",
+        "train_log",
+        "slot_support",
+    )
+    for field in path_fields:
+        value = component_entry.get(field)
+        if value:
+            component_entry[field] = "{}/{}".format(
+                fix_component_dir, Path(str(value)).name
+            )
+    return component_entry
 
 
 def main(argv: Optional[List[str]] = None) -> int:
