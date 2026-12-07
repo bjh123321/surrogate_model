@@ -804,6 +804,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     correction_parsed, _ = parse_rows_to_struct(correction_rows)
     error_selection, error_file_count = _read_error_selection(error_dir, schema)
+    if error_file_count == 0:
+        raise FileNotFoundError(
+            "No ERROR_VF/ERROR_VG/ERROR_VA files were found in {}".format(error_dir)
+        )
     selection_by_combo = _filter_error_selection_by_real_slots(
         error_selection, correction_parsed
     )
