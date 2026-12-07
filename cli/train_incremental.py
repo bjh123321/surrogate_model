@@ -799,7 +799,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             flush=True,
         )
     correction_parsed, _ = parse_rows_to_struct(correction_rows)
-    correction_combinations = combinations_in_rows(correction_parsed)
+    error_dir = _resolve_error_directory(base_dir, paths_ini_path, cp)
+    if not error_dir.is_dir():
+        raise FileNotFoundError(
+            "ERROR_user.py output directory does not exist: {}".format(error_dir)
+        )
+    error_selection, error_file_count = _read_error_selection(error_dir, schema)
+    selection_by_combo = _filter_error_selection_by_real_slots(
+        error_selection, correction_parsed
+    )
+
     selected_excitations = _resolve_id_selection(
         args.excitation, EXCITATION_NAMES, "excitation"
     )
@@ -809,39 +818,56 @@ def main(argv: Optional[List[str]] = None) -> int:
         "channel",
     )
     selected_components = _resolve_component_selection(args.component)
-    components_to_train = tuple(
-        component
-        for component in FDR_COMPONENT_TARGETS
-        if selected_components is None or component in selected_components
-    )
-    available_combinations = set(combinations_in_rows(sim_parsed)) | set(
-        combinations_in_rows(parsed_rows)
-    )
-    required_rebuild = (
-        set(correction_combinations)
-        | set(remapped_rebuild_combinations)
-        | (available_combinations - set(result_models))
-    )
-    affected_combinations = _filter_combinations(
-        sorted(required_rebuild), selected_excitations, selected_channels
-    )
-    if not affected_combinations:
-        raise RuntimeError(
-            "The excitation/channel selectors matched no combinations in the selected_CG "
-            "data or current channel-schema changes"
-        )
+    if selected_excitations is not None or selected_channels is not None or selected_components is not None:
+        filtered_selection = {}
+        for key, component_slots in selection_by_combo.items():
+            excitation_id, channel_id = key
+            if selected_excitations is not None and excitation_id not in selected_excitations:
+                continue
+            if selected_channels is not None and channel_id not in selected_channels:
+                continue
+            selected = {
+                component: slots
+                for component, slots in component_slots.items()
+                if selected_components is None or component in selected_components
+            }
+            if selected:
+                filtered_selection[key] = selected
+        selection_by_combo = filtered_selection
+
     print(
-        f"[SELECTION] rebuild_combinations={len(affected_combinations)}/"
-        f"{len(required_rebuild)} "
-        f"excitations={sorted(selected_excitations) if selected_excitations is not None else 'all'} "
-        f"channels={sorted(selected_channels) if selected_channels is not None else 'all'} "
-        f"components={list(components_to_train)}",
+        "[ERROR-SELECTION] directory={} files={} combinations={} component_slot_pairs={}".format(
+            error_dir,
+            error_file_count,
+            len(selection_by_combo),
+            sum(len(slots) for components in selection_by_combo.values() for slots in components.values()),
+        ),
         flush=True,
     )
     tasks: List[dict] = []
     combination_states: Dict[Tuple[int, int], dict] = {}
-    for index, (excitation_id, channel_id) in enumerate(affected_combinations, 1):
-        key = (int(excitation_id), int(channel_id))
+    affected_combinations = sorted(selection_by_combo)
+    if not affected_combinations:
+        print(
+            "[SELECTION] no F/G/A slot exceeds its configured threshold; "
+            "all parent model weights will be inherited.",
+            flush=True,
+        )
+
+    for index, key in enumerate(affected_combinations, 1):
+        excitation_id, channel_id = key
+        combo_component_slots = selection_by_combo[key]
+        parent_entry = result_models.get(key)
+        label = f"{excitation_name(excitation_id)}/{channel_name(channel_id)}"
+        if parent_entry is None:
+            print(
+                "[SKIP] {}: no parent model entry; no parent network weights to correct.".format(
+                    label
+                ),
+                flush=True,
+            )
+            continue
+
         combo_sim_rows = [
             row for row in sim_parsed
             if int(row.exc_id) == excitation_id and int(row.ch_id) == channel_id
@@ -850,19 +876,26 @@ def main(argv: Optional[List[str]] = None) -> int:
             row for row in parsed_rows
             if int(row.exc_id) == excitation_id and int(row.ch_id) == channel_id
         ]
-        label = f"{excitation_name(excitation_id)}/{channel_name(channel_id)}"
-        final_dir = combination_dir(new_version_dir, excitation_id, channel_id)
-        training_dir = final_dir.parent / f".{final_dir.name}.training"
-        if training_dir.exists():
-            shutil.rmtree(training_dir)
+        fix_combo_dir = (
+            new_version_dir
+            / "FixNN"
+            / excitation_name(excitation_id)
+            / channel_name(channel_id)
+        )
         print(
-            f"========== Correction model {index}/{len(affected_combinations)}: "
-            f"{label}, merged_rows={len(combo_rows)} ==========",
+            "========== Slot correction {}/{}: {} selected={} ==========".format(
+                index,
+                len(affected_combinations),
+                label,
+                {
+                    component: [slot + 1 for slot in sorted(slots)]
+                    for component, slots in combo_component_slots.items()
+                },
+            ),
             flush=True,
         )
         try:
-            parent_entry = result_models.get(key)
-            combo_cfg, _parent_training = copy.deepcopy(cfg), None
+            combo_cfg = copy.deepcopy(cfg)
             _apply_cli_overrides(combo_cfg, args)
             combo_cfg.validation_metric_scope = "all"
             available_keys = {group_key_from_parsed(row) for row in combo_rows}
@@ -870,23 +903,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             combo_validation_keys = set(validation_keys) & available_keys
             if not combo_sim_rows:
                 raise RuntimeError("No simulation data is available for this combination")
-            fidelity_mode = "multifidelity" if combo_rows else "sim_only"
-            prediction_output = "high" if combo_rows else "low"
-
-            if fidelity_mode == "sim_only":
-                combo_cfg.checkpoint_selection = "training"
-                combo_cfg.explicit_train_group_keys = []
-                combo_cfg.explicit_validation_group_keys = []
-                combo_cfg.require_validation = False
-                if hasattr(combo_cfg, "parent_train_loss_targets"):
-                    delattr(combo_cfg, "parent_train_loss_targets")
-                print(
-                    f"[CORRECTION] {label}: no REAL rows; training simulation-only model.",
-                    flush=True,
-                )
-            elif not combo_train_keys:
-                raise RuntimeError("No merged training data is available for this combination")
-            elif combo_validation_keys:
+            if not combo_rows or not combo_train_keys:
+                raise RuntimeError("No merged real training data is available for this combination")
+            if combo_validation_keys:
                 combo_cfg.explicit_train_group_keys = sorted(combo_train_keys)
                 combo_cfg.explicit_validation_group_keys = sorted(combo_validation_keys)
                 combo_cfg.require_validation = True
@@ -895,86 +914,113 @@ def main(argv: Optional[List[str]] = None) -> int:
                 combo_cfg.explicit_train_group_keys = sorted(available_keys)
                 combo_cfg.explicit_validation_group_keys = []
                 combo_cfg.require_validation = False
-                parent_fidelity = (
-                    None
-                    if parent_entry is None
-                    else str(parent_entry.get("fidelity_mode", "multifidelity"))
-                )
-                if parent_entry is not None and parent_fidelity == "multifidelity":
+                if str(parent_entry.get("fidelity_mode", "multifidelity")) == "multifidelity":
                     parent_loss_targets = _parent_component_train_losses(
                         new_version_dir, parent_entry
                     )
                     combo_cfg.parent_train_loss_targets = parent_loss_targets
                     combo_cfg.epochs_after_parent_loss = int(args.epochs_after_parent_loss)
-                    print(
-                        f"[CORRECTION] {label}: all rows train; component train_loss targets="
-                        f"{parent_loss_targets}, then {combo_cfg.epochs_after_parent_loss} epochs.",
-                        flush=True,
-                    )
-                else:
-                    # A simulation-only parent has no comparable real-data loss.
-                    # When real samples first arrive, train the new correction head
-                    # for the configured stage-2 epochs and select by real train loss.
-                    if hasattr(combo_cfg, "parent_train_loss_targets"):
-                        delattr(combo_cfg, "parent_train_loss_targets")
-                    print(
-                        f"[CORRECTION] {label}: upgrading "
-                        f"{parent_fidelity or 'new'} model to multifidelity; "
-                        "no real validation or comparable parent real-loss target, "
-                        "so stage 2 selects by real training loss.",
-                        flush=True,
-                    )
 
             combo_correction_keys = {
                 group_key_from_parsed(row) for row in correction_parsed
                 if int(row.exc_id) == excitation_id and int(row.ch_id) == channel_id
             }
-            dataset_metadata = {
-                "manifest": manifest,
-                "dataset_manifest_path": "../../../dataset_manifest.json",
-                "training_mode": "correction_full_retrain",
-                "sim_dataset_fingerprint": sim_manifest["dataset_fingerprint"],
-                "fidelity_mode": fidelity_mode,
-                "prediction_output": prediction_output,
-                "model_filename": "model.pth",
-                "parent_model_version": base_model_version,
-                "parent_dataset_fingerprint": None if parent_manifest is None else parent_manifest.get("dataset_fingerprint"),
-                "excitation_id": excitation_id,
-                "excitation_name": excitation_name(excitation_id),
-                "channel_id": channel_id,
-                "corrected_group_keys": [list(key) for key in sorted(combo_correction_keys)],
-                "replaced_group_keys": [list(key) for key in merge_info["replaced_group_keys"]],
-                "added_group_keys": [list(key) for key in merge_info["added_group_keys"]],
-                "selected_components": list(components_to_train),
-                "target_names": target_names,
-            }
+            fidelity_mode = "multifidelity"
+            prediction_output = "high"
+            fix_combo_relative = "FixNN/{}/{}".format(
+                excitation_name(excitation_id), channel_name(channel_id)
+            )
             combination_states[key] = {
                 "label": label,
-                "final_dir": final_dir,
-                "training_dir": training_dir,
-                "has_parent": parent_entry is not None,
+                "fix_combo_dir": fix_combo_dir,
+                "fix_combo_relative": fix_combo_relative,
+                "has_parent": True,
                 "row_count": len(combo_rows),
                 "sim_row_count": len(combo_sim_rows),
                 "real_row_count": len(combo_rows),
                 "fidelity_mode": fidelity_mode,
                 "prediction_output": prediction_output,
-                "components": tuple(components_to_train),
+                "component_slots": {
+                    component: sorted(slots)
+                    for component, slots in combo_component_slots.items()
+                },
                 "results": {},
                 "finalized": False,
             }
-            for component in components_to_train:
+
+            for component, slot_indices in combo_component_slots.items():
+                parent_component_entry = parent_entry.get("components", {}).get(component)
+                if not parent_component_entry:
+                    raise RuntimeError(
+                        "Parent model inventory is missing FDR component {!r}".format(component)
+                    )
+                parent_checkpoint = (
+                    base_version_dir / parent_component_entry["checkpoint"]
+                )
+                normalizer_paths = {
+                    "input_sim": parent_component_entry.get("normalizer_input_sim")
+                    or parent_component_entry.get("normalizer_input"),
+                    "output_sim": parent_component_entry.get("normalizer_output_sim")
+                    or parent_component_entry.get("normalizer_output"),
+                    "input_real": parent_component_entry.get("normalizer_input_real")
+                    or parent_component_entry.get("normalizer_input"),
+                    "output_real": parent_component_entry.get("normalizer_output_real")
+                    or parent_component_entry.get("normalizer_output"),
+                }
+                component_cfg = copy.deepcopy(combo_cfg)
+                component_cfg._incremental_selected_slots = list(slot_indices)
+                component_cfg._incremental_parent_checkpoint = str(parent_checkpoint)
+                component_cfg._incremental_parent_normalizers = {
+                    name: str(base_version_dir / relative_path)
+                    for name, relative_path in normalizer_paths.items()
+                    if relative_path
+                }
+                dataset_metadata = {
+                    "manifest": manifest,
+                    "dataset_manifest_path": "../../../dataset_manifest.json",
+                    "training_mode": "slot_selective_incremental_correction",
+                    "sim_dataset_fingerprint": sim_manifest["dataset_fingerprint"],
+                    "fidelity_mode": fidelity_mode,
+                    "prediction_output": prediction_output,
+                    "model_filename": "model.pth",
+                    "parent_model_version": base_model_version,
+                    "parent_dataset_fingerprint": (
+                        None if parent_manifest is None
+                        else parent_manifest.get("dataset_fingerprint")
+                    ),
+                    "excitation_id": excitation_id,
+                    "excitation_name": excitation_name(excitation_id),
+                    "channel_id": channel_id,
+                    "corrected_group_keys": [
+                        list(group_key) for group_key in sorted(combo_correction_keys)
+                    ],
+                    "replaced_group_keys": [
+                        list(group_key) for group_key in merge_info["replaced_group_keys"]
+                    ],
+                    "added_group_keys": [
+                        list(group_key) for group_key in merge_info["added_group_keys"]
+                    ],
+                    "selected_components": [component],
+                    "selected_slots": [slot + 1 for slot in slot_indices],
+                    "target_names": list(FDR_COMPONENT_TARGETS[component]),
+                    "storage_directory": "{}/{}".format(fix_combo_relative, component),
+                }
                 print(
-                    f"[CORRECTION-QUEUE] full retrain {label}/{component} "
-                    f"mode={fidelity_mode}",
+                    "[CORRECTION-QUEUE] {} / {} slots={} storage={}".format(
+                        label,
+                        component,
+                        [slot + 1 for slot in slot_indices],
+                        fix_combo_dir / component,
+                    ),
                     flush=True,
                 )
                 tasks.append(
                     {
-                        "cfg": combo_cfg,
+                        "cfg": component_cfg,
                         "sim_parsed": combo_sim_rows,
                         "real_parsed": combo_rows,
                         "model_version": new_model_version,
-                        "version_dir": str(training_dir),
+                        "version_dir": str(fix_combo_dir),
                         "args": args,
                         "dataset_metadata": dataset_metadata,
                         "excitation_id": excitation_id,
@@ -983,21 +1029,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                     }
                 )
         except Exception as exc:
-            if training_dir.exists():
-                shutil.rmtree(training_dir)
             failures.append(
                 {
                     "excitation_id": excitation_id,
                     "excitation_name": excitation_name(excitation_id),
                     "channel_id": channel_id,
+                    "components": sorted(combo_component_slots),
+                    "selected_slots": {
+                        component: [slot + 1 for slot in sorted(slots)]
+                        for component, slots in combo_component_slots.items()
+                    },
                     "row_count": len(combo_rows),
                     "error_type": type(exc).__name__,
                     "error": str(exc),
                     "traceback": traceback.format_exc(),
-                    "parent_model_retained": key in result_models,
+                    "parent_model_retained": True,
                 }
             )
-            print(f"[SKIP] {label}: {type(exc).__name__}: {exc}", flush=True)
+            print("[SKIP] {}: {}: {}".format(label, type(exc).__name__, exc), flush=True)
 
     def write_incremental_inventory():
         write_model_inventory(
