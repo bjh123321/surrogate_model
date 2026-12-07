@@ -20,6 +20,7 @@ from surrogate_model.models.blocks import (
     TargetMultifidelityMFDNN,
     count_parameter_groups,
 )
+from surrogate_model.models.checkpoint_utils import checkpoint_state_dict
 from surrogate_model.train.dataloaders import (
     build_dataloaders,
     build_low_fidelity_dataloader,
@@ -319,7 +320,30 @@ def _add_scope_fields(row: dict, prefix: str, scope_losses: dict):
         row[f"{prefix}_{scope}"] = "" if entry is None else entry["loss"]
 
 
-def _eval_model(model, dl, device, mean, std, target_names, eval_excitation_ids=None):
+def _mask_selected_slots(mask, selected_slots):
+    if selected_slots is None:
+        return mask
+    if mask.ndim < 2:
+        return mask
+    keep = torch.zeros(mask.shape[-1], dtype=mask.dtype, device=mask.device)
+    keep[list(selected_slots)] = 1
+    return mask * keep.unsqueeze(0)
+
+
+def _selected_slot_parameters(group, selected_slots):
+    if selected_slots is None or not hasattr(group, "slots"):
+        return list(group.parameters())
+    return [
+        parameter
+        for slot in selected_slots
+        for parameter in group.slots[int(slot)].parameters()
+    ]
+
+
+def _eval_model(
+    model, dl, device, mean, std, target_names,
+    eval_excitation_ids=None, selected_slots=None,
+):
     if dl is None or len(dl.dataset) == 0:
         return None, _part_dict_zero(target_names)
     model.eval()
@@ -333,6 +357,7 @@ def _eval_model(model, dl, device, mean, std, target_names, eval_excitation_ids=
             if filtered is None:
                 continue
             H, M, e, c, mask, y = filtered
+            mask = _mask_selected_slots(mask, selected_slots)
             loss, parts = _representation_loss(
                 model(H, M, e, c), y, mask, mean, std, target_names,
                 outputs_normalized=bool(getattr(model, "outputs_normalized", False)),
@@ -515,6 +540,68 @@ def _write_multifidelity_log(path: Path, rows: List[dict]):
             writer.writerow({key: row.get(key, "") for key in fields})
 
 
+def _initialize_incremental_component_model(model, cfg):
+    raw_slots = getattr(cfg, "_incremental_selected_slots", None)
+    if raw_slots is None:
+        return None
+    selected_slots = tuple(sorted({int(slot) for slot in raw_slots}))
+    if not selected_slots:
+        raise ValueError("Incremental selected-slot list must not be empty")
+    if not all(hasattr(group, "slots") for group in (model.low, model.lin, model.adaptation)):
+        raise RuntimeError(
+            "Slot-selective incremental training requires the existing independent-slot model"
+        )
+    if any(slot < 0 or slot >= int(cfg.K_max) for slot in selected_slots):
+        raise ValueError(
+            "Incremental slot indices must be zero-based and within [0, K_max)"
+        )
+    parent_checkpoint_path = getattr(cfg, "_incremental_parent_checkpoint", None)
+    if not parent_checkpoint_path:
+        raise RuntimeError(
+            "Slot-selective incremental training requires the parent component checkpoint"
+        )
+    parent_checkpoint_path = Path(parent_checkpoint_path)
+    if not parent_checkpoint_path.is_file():
+        raise FileNotFoundError(
+            "Parent component checkpoint does not exist: {}".format(parent_checkpoint_path)
+        )
+    random_state = {
+        key: value.detach().clone()
+        for key, value in model.state_dict().items()
+    }
+    try:
+        checkpoint = torch.load(
+            parent_checkpoint_path, map_location="cpu", weights_only=True
+        )
+    except TypeError:
+        checkpoint = torch.load(parent_checkpoint_path, map_location="cpu")
+    parent_state = checkpoint_state_dict(checkpoint)
+    model.load_state_dict(parent_state, strict=True)
+    inherited_state = model.state_dict()
+    for slot in selected_slots:
+        for group_name in ("low", "lin", "adaptation"):
+            prefix = "{}.slots.{}.".format(group_name, slot)
+            matched = False
+            for key, value in random_state.items():
+                if key.startswith(prefix):
+                    inherited_state[key] = value
+                    matched = True
+            if not matched:
+                raise RuntimeError(
+                    "Parent component has no independently initialized {} slot {}".format(
+                        group_name, slot + 1
+                    )
+                )
+    model.load_state_dict(inherited_state, strict=True)
+    print(
+        "[INITIALIZATION] parent={} random_slots={}".format(
+            parent_checkpoint_path, [slot + 1 for slot in selected_slots]
+        ),
+        flush=True,
+    )
+    return selected_slots
+
+
 def train_multifidelity_component(
     fold: int,
     cfg: Config,
@@ -580,6 +667,7 @@ def train_multifidelity_component(
         )
 
     model = TargetMultifidelityMFDNN(cfg).to(device)
+    selected_slots = _initialize_incremental_component_model(model, cfg)
     low_view = _TargetOutputView(model, "low")
     high_view = _TargetOutputView(model, "high")
     mean_sim = torch.as_tensor(out_norm_sim.mean, dtype=torch.float32, device=device)
@@ -615,10 +703,18 @@ def train_multifidelity_component(
     # matching user_for_win7_fixed_exc_channel's per-combination behavior.
     for parameter in model.parameters():
         parameter.requires_grad_(False)
-    for parameter in model.low.parameters():
-        parameter.requires_grad_(True)
+    if selected_slots is None:
+        for parameter in model.low.parameters():
+            parameter.requires_grad_(True)
+    else:
+        for slot in selected_slots:
+            for parameter in model.low.slots[slot].parameters():
+                parameter.requires_grad_(True)
+    stage1_parameters = [
+        parameter for parameter in model.low.parameters() if parameter.requires_grad
+    ]
     optimizer1 = torch.optim.AdamW(
-        model.low.parameters(), lr=cfg.lr_low_adam, weight_decay=cfg.weight_decay
+        stage1_parameters, lr=cfg.lr_low_adam, weight_decay=cfg.weight_decay
     )
     scheduler1 = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer1, mode="min", factor=0.5, patience=20, min_lr=1e-6
@@ -633,6 +729,7 @@ def train_multifidelity_component(
         total, count = 0.0, 0
         for batch in sim_dl:
             H, M, e, c, mask, target = _to_device(batch, device)
+            mask = _mask_selected_slots(mask, selected_slots)
             optimizer1.zero_grad(set_to_none=True)
             prediction = model.forward_low(H, M, e, c)
             loss, _parts = _representation_loss(
@@ -645,13 +742,14 @@ def train_multifidelity_component(
                 outputs_normalized=True,
             )
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.low.parameters(), 5.0)
+            torch.nn.utils.clip_grad_norm_(stage1_parameters, 5.0)
             optimizer1.step()
             total += float(loss.detach().item()) * H.size(0)
             count += H.size(0)
         train_loss = total / max(count, 1)
         val_loss, _ = _eval_model(
-            low_view, sim_val_dl, device, mean_sim, std_sim, target_names
+            low_view, sim_val_dl, device, mean_sim, std_sim, target_names,
+            selected_slots=selected_slots,
         )
         metric = (
             train_loss
@@ -727,13 +825,22 @@ def train_multifidelity_component(
     freeze_low = bool(getattr(cfg, "freeze_low_stage2", False))
     for parameter in model.parameters():
         parameter.requires_grad_(False)
-    for parameter in model.lin.parameters():
-        parameter.requires_grad_(True)
-    for parameter in model.adaptation.parameters():
-        parameter.requires_grad_(True)
-    if not freeze_low:
-        for parameter in model.low.parameters():
+    if selected_slots is None:
+        for parameter in model.lin.parameters():
             parameter.requires_grad_(True)
+        for parameter in model.adaptation.parameters():
+            parameter.requires_grad_(True)
+        if not freeze_low:
+            for parameter in model.low.parameters():
+                parameter.requires_grad_(True)
+    else:
+        for slot in selected_slots:
+            for group in (model.lin, model.adaptation):
+                for parameter in group.slots[slot].parameters():
+                    parameter.requires_grad_(True)
+            if not freeze_low:
+                for parameter in model.low.slots[slot].parameters():
+                    parameter.requires_grad_(True)
     stage2_parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer2 = torch.optim.AdamW(
         stage2_parameters, lr=cfg.lr_high_adam, weight_decay=cfg.weight_decay
@@ -777,6 +884,7 @@ def train_multifidelity_component(
         count = 0
         for real_batch in real_dl:
             H_r, M_r, e_r, c_r, mask_r, target_r = _to_device(real_batch, device)
+            mask_r = _mask_selected_slots(mask_r, selected_slots)
             optimizer2.zero_grad(set_to_none=True)
             _out_low_r, out_high_r = model(H_r, M_r, e_r, c_r)
             loss_real, _ = _representation_loss(
@@ -794,6 +902,7 @@ def train_multifidelity_component(
                 H_s, M_s, e_s, c_s, mask_s, target_s = _to_device(
                     next(sim_iterator), device
                 )
+                mask_s = _mask_selected_slots(mask_s, selected_slots)
                 out_low_s = model.forward_low(H_s, M_s, e_s, c_s)
                 loss_sim, _ = _representation_loss(
                     out_low_s,
@@ -817,7 +926,8 @@ def train_multifidelity_component(
         sim_loss = total_sim / max(count, 1)
         combined_loss = total_combined / max(count, 1)
         val_loss, _ = _eval_model(
-            high_view, real_val_dl, device, mean_real, std_real, target_names
+            high_view, real_val_dl, device, mean_real, std_real, target_names,
+            selected_slots=selected_slots,
         )
         raw_metric = (
             real_loss
