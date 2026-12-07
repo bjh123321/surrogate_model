@@ -145,12 +145,12 @@ def prepare_sim_dataset(user_input_path: Path, output_dir: Path = None) -> Path:
     #   ChnTableHeader_2/SAMPLE_FOR_XGD -> sim_dataset_2
     # Keep the legacy direct SAMPLE_FOR_XGD selection for existing projects.
     batch_match = re.fullmatch(
-        r"ChnTableHeader(?:_(\\d+))?",
+        r"ChnTableHeader(?:_(\d+))?",
         source_name,
         flags=re.IGNORECASE,
     )
     legacy_match = re.fullmatch(
-        r"SAMPLE_FOR_XGD(?:_[^/\\\\:]+)?",
+        r"SAMPLE_FOR_XGD(?:_[^/\\:]+)?",
         source_name,
         flags=re.IGNORECASE,
     )
