@@ -99,7 +99,7 @@ def _parse_int_list(raw: str) -> List[int]:
 def _run_incremental_component_tasks(
     tasks: List[dict], parallel_workers: int, *, worker=None
 ):
-    """Yield component-worker results; each task owns one staged component directory."""
+    """Yield component-worker results; each task writes one component in FixNN."""
     worker = _train_component_worker if worker is None else worker
     worker_count = int(parallel_workers)
     if worker_count <= 0:
@@ -577,6 +577,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         channel_names_present(raw_sim_rows, sim_source_names),
     )
     configure_channel_names(schema.channel_names)
+    error_dir = _resolve_error_directory(base_dir, paths_ini_path, cp)
+    if not error_dir.is_dir():
+        raise FileNotFoundError(
+            "ERROR_user.py output directory does not exist: {}".format(error_dir)
+        )
     sim_rows, sim_report = remap_dataset_rows(
         raw_sim_rows,
         schema,
@@ -805,11 +810,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             flush=True,
         )
     correction_parsed, _ = parse_rows_to_struct(correction_rows)
-    error_dir = _resolve_error_directory(base_dir, paths_ini_path, cp)
-    if not error_dir.is_dir():
-        raise FileNotFoundError(
-            "ERROR_user.py output directory does not exist: {}".format(error_dir)
-        )
     error_selection, error_file_count = _read_error_selection(error_dir, schema)
     selection_by_combo = _filter_error_selection_by_real_slots(
         error_selection, correction_parsed
