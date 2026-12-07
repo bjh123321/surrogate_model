@@ -532,8 +532,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     paths_ini_path = Path(lines[0]).expanduser()
+    if not paths_ini_path.is_absolute():
+        paths_ini_path = (user_input_path.parent / paths_ini_path).resolve()
     cp = configparser.ConfigParser()
-    cp.read(paths_ini_path, encoding="utf-8")
+    if not cp.read(paths_ini_path, encoding="utf-8"):
+        raise FileNotFoundError(
+            "Path configuration INI does not exist: {}".format(paths_ini_path)
+        )
     data_dir = _path_from_ini(cp, paths_ini_path, "CG")
     model_dir = _path_from_ini(cp, paths_ini_path, "MX_XGD")
     base_model_version, new_model_version = lines[1], lines[2]
