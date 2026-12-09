@@ -33,6 +33,16 @@ from surrogate_model.train.dataloaders import (
 from surrogate_model.utils.dist_utils import is_main_process
 
 
+NETWORK_INITIALIZATION_SEED = 42
+
+
+def _seed_network_initialization():
+    """Reset PyTorch RNG immediately before constructing a trainable network."""
+    torch.manual_seed(NETWORK_INITIALIZATION_SEED)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(NETWORK_INITIALIZATION_SEED)
+
+
 BASE_OUTPUT_NAMES = ("alpha", "omega", "rho", "sin_theta", "cos_theta")
 EXCITATION_LOSS_SCOPES = (
     ("all", None),
@@ -683,6 +693,7 @@ def train_multifidelity_component(
             f"sim={target_names}, real={out_norm_real.target_names()}"
         )
 
+    _seed_network_initialization()
     model = TargetMultifidelityMFDNN(cfg).to(device)
     selected_slots = _initialize_incremental_component_model(model, cfg)
     low_view = _TargetOutputView(model, "low")
@@ -1068,6 +1079,7 @@ def train_one_fold(fold: int, cfg: Config, real_parsed, args):
     cfg.embed_channel_num = max(int(getattr(cfg, "embed_channel_num", 0)), max(int(p.ch_id) for p in real_parsed) + 1)
 
     target_names = out_norm.target_names()
+    _seed_network_initialization()
     if getattr(cfg, "model_target_names", None):
         model_core = TargetMFDNN(cfg).to(device)
     else:

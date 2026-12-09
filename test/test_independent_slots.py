@@ -4,7 +4,16 @@ import pytest
 import torch
 
 from surrogate_model.config import Config
-from surrogate_model.models.blocks import TargetMultifidelityMFDNN, count_parameter_groups
+from surrogate_model.models.blocks import (
+    MFDNN,
+    TargetMFDNN,
+    TargetMultifidelityMFDNN,
+    count_parameter_groups,
+)
+from surrogate_model.train.loops import (
+    NETWORK_INITIALIZATION_SEED,
+    _seed_network_initialization,
+)
 from surrogate_model.models.checkpoint_utils import (
     build_model_from_checkpoint,
     load_slot_checkpoint_bundle,
@@ -23,6 +32,32 @@ def config(names=("freq",)):
 def inputs():
     return (torch.randn(4, 1), torch.randn(4, 1),
             torch.zeros(4, dtype=torch.long), torch.zeros(4, dtype=torch.long))
+
+
+@pytest.mark.parametrize("model_kind", ["fdr", "target", "legacy"])
+def test_all_training_model_initializers_use_seed_42(model_kind):
+    cfg = config()
+    constructors = {
+        "fdr": TargetMultifidelityMFDNN,
+        "target": TargetMFDNN,
+        "legacy": MFDNN,
+    }
+
+    _seed_network_initialization()
+    first = constructors[model_kind](cfg)
+    first_state = {
+        name: value.detach().clone()
+        for name, value in first.state_dict().items()
+    }
+
+    torch.manual_seed(123456)
+    _seed_network_initialization()
+    second = constructors[model_kind](cfg)
+
+    assert NETWORK_INITIALIZATION_SEED == 42
+    assert torch.initial_seed() == 42
+    for name, value in second.state_dict().items():
+        torch.testing.assert_close(first_state[name], value, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("names", [("freq",), ("damping",), ("magnitude",), ("sin_theta", "cos_theta")])

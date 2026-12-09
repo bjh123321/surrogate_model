@@ -9,7 +9,10 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from surrogate_model.train.loops import train_multifidelity_component
+from surrogate_model.train.loops import (
+    NETWORK_INITIALIZATION_SEED,
+    train_multifidelity_component,
+)
 from surrogate_model.utils.dist_utils import is_main_process
 from surrogate_model.utils.excitation_channel_models import FDR_COMPONENT_TARGETS
 from surrogate_model.utils.model_artifacts import atomic_write_json, load_json, read_code_metadata, sha256_file
@@ -62,7 +65,8 @@ def _training_values(cfg, args) -> dict:
             "min_lr": 1e-6,
         },
         "gradient_clip_norm": 5.0,
-        "seed": int(getattr(cfg, "val_seed", 42)),
+        "seed": NETWORK_INITIALIZATION_SEED,
+        "network_initialization_seed": NETWORK_INITIALIZATION_SEED,
         "num_workers": int(cfg.num_workers),
         "prefetch": int(cfg.prefetch),
         "device": actual_device,
@@ -169,6 +173,7 @@ def build_checkpoint_metadata(*, model_version: str, dataset_metadata: Mapping) 
         ),
         "training_mode": training_mode,
         "initialization_mode": "random",
+        "initialization_seed": NETWORK_INITIALIZATION_SEED,
         "model_version": model_version,
         "parent_model_version": dataset_metadata.get("parent_model_version"),
         "parent_checkpoint_used_for_weights": False,
@@ -489,7 +494,7 @@ def run_component_training(
     elif hasattr(component_cfg, "parent_train_loss_target"):
         delattr(component_cfg, "parent_train_loss_target")
 
-    seed = int(getattr(component_cfg, "val_seed", 42)) + component_index
+    seed = NETWORK_INITIALIZATION_SEED
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
