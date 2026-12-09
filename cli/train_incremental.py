@@ -50,7 +50,6 @@ from surrogate_model.utils.model_artifacts import (
 )
 from surrogate_model.utils.channel_schema import (
     LEGACY_CHANNEL_NAMES,
-    SIM_ONLY_CHANNEL_NAMES,
     channel_detail_path_from_ini,
     channel_names_present,
     load_channel_schema,
@@ -479,9 +478,6 @@ def _read_error_selection(error_dir: Path, schema) -> Tuple[Dict[Tuple[int, int]
                     except (TypeError, ValueError):
                         continue
                 if not 0 <= int(channel_id) < len(schema.channel_names):
-                    continue
-                channel_name_value = str(schema.channel_names[int(channel_id)])
-                if channel_name_value in SIM_ONLY_CHANNEL_NAMES:
                     continue
                 for slot_index in range(3):
                     try:

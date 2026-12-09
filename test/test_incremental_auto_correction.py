@@ -18,28 +18,20 @@ from surrogate_model.utils.excitation_channel_models import (
     copy_parent_model_directories_remapped,
     model_entry,
 )
-from surrogate_model.utils.channel_schema import (
-    LEGACY_CHANNEL_NAMES,
-    SIM_ONLY_CHANNEL_NAMES,
-)
+from surrogate_model.utils.channel_schema import LEGACY_CHANNEL_NAMES
 
 
 def test_error_files_select_component_slots_and_a_maps_to_both_residue_heads():
     with TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
-        channel_names = ("LVT1",) + tuple(sorted(SIM_ONLY_CHANNEL_NAMES))
+        channel_names = ("LVT1",)
         schema = SimpleNamespace(
             id_by_name={name: index for index, name in enumerate(channel_names)},
             channel_names=channel_names,
         )
-        sim_only_error_rows = "".join(
-            "3.0,0.90,{},99.0,99.0,99.0\n".format(name)
-            for name in sorted(SIM_ONLY_CHANNEL_NAMES)
-        )
         (root / "ERROR_VF_H0300_FXD_FDC.dat").write_text(
             "H,M,ch,err1,err2,err3\n"
-            "3.0,0.90,LVT1,10.1,10.0,nan\n"
-            + sim_only_error_rows,
+            "3.0,0.90,LVT1,10.1,10.0,nan\n",
             encoding="utf-8",
         )
         (root / "ERROR_VG_H0300_FXD_FDC.dat").write_text(

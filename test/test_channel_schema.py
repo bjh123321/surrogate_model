@@ -6,7 +6,6 @@ from openpyxl import Workbook
 
 from surrogate_model.utils.channel_schema import (
     LEGACY_CHANNEL_NAMES,
-    SIM_ONLY_CHANNEL_NAMES,
     load_channel_schema,
     read_dataset_list,
     remap_dataset_rows,
@@ -62,46 +61,6 @@ class ChannelSchemaTests(unittest.TestCase):
                 [(0, 0)],
             )
             self.assertEqual(report["skipped_sim_only_real"], 1)
-
-    def test_all_six_known_pure_sim_channels_are_excluded_from_real_data(self):
-        with TemporaryDirectory() as temp_dir:
-            workbook_path = Path(temp_dir) / "channels.xlsx"
-            workbook = Workbook()
-            sheet = workbook.active
-            sheet.append(["序号", "表头（机载）", "相关激励位置"])
-            for index, name in enumerate(sorted(SIM_ONLY_CHANNEL_NAMES), 1):
-                # Even if the workbook contains a position, these six channels
-                # remain simulation-only by the project data contract.
-                sheet.append([index, name, "FXD"])
-            workbook.save(str(workbook_path))
-
-            schema = load_channel_schema(workbook_path, SIM_ONLY_CHANNEL_NAMES)
-            self.assertEqual(set(schema.channel_names), set(SIM_ONLY_CHANNEL_NAMES))
-            self.assertTrue(all(item.sim_only_exception for item in schema.channels))
-
-            source_rows = [
-                [3.0, 0.90, 0.0, float(index)] + [0.0] * 12
-                for index in range(len(schema.channel_names))
-            ]
-            sim_rows, _ = remap_dataset_rows(
-                source_rows,
-                schema,
-                schema.channel_names,
-                include_sim_only_exceptions=True,
-                source_label="sim",
-            )
-            real_rows, report = remap_dataset_rows(
-                source_rows,
-                schema,
-                schema.channel_names,
-                include_sim_only_exceptions=False,
-                source_label="real",
-            )
-            self.assertEqual(len(sim_rows), len(SIM_ONLY_CHANNEL_NAMES))
-            self.assertEqual(real_rows, [])
-            self.assertEqual(
-                report["skipped_sim_only_real"], len(SIM_ONLY_CHANNEL_NAMES)
-            )
 
     def test_dataset_list_supports_relative_paths_comments_and_empty_files(self):
         with TemporaryDirectory() as temp_dir:

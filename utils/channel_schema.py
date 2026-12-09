@@ -11,9 +11,6 @@ from surrogate_model.data.io import SPLIT_EXCITATION_IDS, read_real_dataset
 
 
 SUPPORTED_POSITIONS = ("JFY", "FXD", "PW")
-SIM_ONLY_CHANNEL_NAMES = frozenset(
-    {"F1Z", "F1Y", "ZWL1Y", "ZWL1Z", "YWL1Y", "YWL1Z"}
-)
 EXCITATION_NAMES = {value: key for key, value in SPLIT_EXCITATION_IDS.items()}
 LEGACY_CHANNEL_NAMES = (
     "LW1", "LW2", "LW3", "LAI", "RW1", "RW2", "RW3", "RAI",
@@ -168,18 +165,11 @@ def load_channel_schema(
         workbook.close()
 
     sim_names = {str(name) for name in sim_channel_names}
-    normal = [
-        (name, position)
-        for name, position in excel_rows
-        if position is not None and name not in SIM_ONLY_CHANNEL_NAMES
-    ]
+    normal = [(name, position) for name, position in excel_rows if position is not None]
     exceptions = [
         (name, None)
         for name, position in excel_rows
-        if (
-            (position is None and name in sim_names)
-            or name in SIM_ONLY_CHANNEL_NAMES
-        )
+        if position is None and name in sim_names
     ]
     # Extra simulation columns have no workbook row but must survive remapping.
     exceptions.extend(
@@ -303,13 +293,7 @@ def remap_dataset_rows(
         if definition is None:
             skipped_not_selected += 1
             continue
-        if (
-            not include_sim_only_exceptions
-            and (
-                definition.sim_only_exception
-                or name in SIM_ONLY_CHANNEL_NAMES
-            )
-        ):
+        if definition.sim_only_exception and not include_sim_only_exceptions:
             skipped_sim_only_real += 1
             continue
         target_excitation_id = _target_excitation_id(
