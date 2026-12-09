@@ -74,6 +74,7 @@ def test_error_files_select_component_slots_and_a_maps_to_both_residue_heads():
 
 
 def test_legacy_fixnn_component_is_migrated_into_standard_component_directory():
+    configure_channel_names(["LVT1"])
     with TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         parent_dir = root / "M0.80"
@@ -130,6 +131,7 @@ def test_legacy_fixnn_component_is_migrated_into_standard_component_directory():
             for slot in (1, 2, 3)
         ]
         assert not (new_dir / "FixNN").exists()
+    configure_channel_names(LEGACY_CHANNEL_NAMES)
 
 
 def test_fixnn_text_lists_real_channel_names_and_parameter_slots_only():
