@@ -507,7 +507,8 @@ def run_component_training(
     component_metadata = dict(dataset_metadata)
     component_metadata.update(
         {
-            "model_filename": "model.pth",
+            "model_filename": "model_slot1.pth",
+            "model_filenames": ["model_slot1.pth", "model_slot2.pth", "model_slot3.pth"],
             "target_component": component,
             "target_names": list(target_names),
             "fidelity_mode": fidelity_mode,
@@ -517,7 +518,7 @@ def run_component_training(
     run_args = copy.copy(args)
     run_args.out_dir = str(component_dir)
     run_args.normalizer_dir = str(component_dir)
-    run_args.model_save_path = str(component_dir / "model.pth")
+    run_args.model_save_path = str(component_dir / "model_slot1.pth")
     run_args.train_log_path = str(component_dir / "train_log.csv")
     run_args.kfold = int(getattr(run_args, "kfold", 0) or 0)
     run_args.fold_index = 0

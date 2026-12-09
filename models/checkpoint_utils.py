@@ -3,7 +3,7 @@ from __future__ import annotations
 import warnings
 import re
 from pathlib import Path
-from typing import Mapping, Optional, Tuple, Union
+from typing import List, Mapping, Optional, Tuple, Union
 
 import torch
 
@@ -170,6 +170,166 @@ def restore_model_config_from_checkpoint(
     else:
         cfg.use_lora = bool(use_lora)
     return cfg
+
+
+
+_SLOT_PARAMETER_KEY = re.compile(r"^(low|lin|adaptation)\.slots\.(\d+)\.")
+_SLOT_PARAMETER_GROUPS = frozenset({"low", "lin", "adaptation"})
+SLOT_CHECKPOINT_FORMAT = "independent_slot_v1"
+
+
+def _load_checkpoint_file(path: Union[str, Path]):
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def save_slot_checkpoint_bundle(
+    checkpoint: Mapping, component_dir: Union[str, Path]
+) -> List[Path]:
+    """Save one checkpoint per independent slot, retaining shared embeddings in each file."""
+    if not bool(checkpoint.get("independent_slots", False)):
+        raise RuntimeError("Per-slot checkpoint saving requires independent_slots=True")
+    state = checkpoint_state_dict(checkpoint)
+    slot_count = int(checkpoint.get("K_max", 0))
+    if slot_count != 3:
+        raise RuntimeError(
+            "The FDR checkpoint layout requires exactly three slots, got K_max={}".format(
+                slot_count
+            )
+        )
+
+    component_dir = Path(component_dir)
+    component_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for slot_index in range(slot_count):
+        slot_state = {}
+        found_groups = set()
+        for key, value in state.items():
+            match = _SLOT_PARAMETER_KEY.match(str(key))
+            if match is None:
+                slot_state[key] = value
+                continue
+            if int(match.group(2)) == slot_index:
+                slot_state[key] = value
+                found_groups.add(match.group(1))
+        if found_groups != _SLOT_PARAMETER_GROUPS:
+            raise RuntimeError(
+                "Cannot split checkpoint slot {}: expected slot parameter groups {}, got {}".format(
+                    slot_index + 1, sorted(_SLOT_PARAMETER_GROUPS), sorted(found_groups)
+                )
+            )
+        slot_payload = dict(checkpoint)
+        slot_payload["model_state_dict"] = slot_state
+        slot_payload["slot_number"] = slot_index + 1
+        slot_payload["slot_checkpoint_format"] = SLOT_CHECKPOINT_FORMAT
+        path = component_dir / "model_slot{}.pth".format(slot_index + 1)
+        torch.save(slot_payload, path)
+        paths.append(path)
+    return paths
+
+
+def load_slot_checkpoint_bundle(paths) -> dict:
+    """Merge shared parameters and the matching slot parameters from a complete slot bundle."""
+    paths = [Path(path) for path in paths]
+    if not paths:
+        raise ValueError("At least one slot checkpoint path is required")
+
+    loaded = [_load_checkpoint_file(path) for path in paths]
+    first = loaded[0]
+    if not isinstance(first, Mapping):
+        raise TypeError("Slot checkpoint must contain a mapping")
+    slot_count = int(first.get("K_max", 0))
+    if slot_count != 3 or len(loaded) != slot_count:
+        raise RuntimeError(
+            "The FDR slot checkpoint bundle requires three files matching K_max=3: "
+            "files={}, K_max={}".format(len(loaded), slot_count)
+        )
+
+    metadata_fields = (
+        "model_type", "target_component", "target_names", "K_max",
+        "independent_slots", "use_lora", "use_modulation", "modulation_mode",
+        "embed_excitation_num", "embed_excitation_dim",
+        "embed_channel_num", "embed_channel_dim",
+        "low_hidden", "adapt_hidden", "dropout_prob",
+        "pole_target", "residue_target", "fidelity_mode", "prediction_output",
+        "excitation_id", "channel_id",
+    )
+    shared_state = None
+    merged_state = {}
+    seen_slots = set()
+    for path, checkpoint in zip(paths, loaded):
+        if not isinstance(checkpoint, Mapping):
+            raise TypeError("Slot checkpoint {} must contain a mapping".format(path))
+        if checkpoint.get("slot_checkpoint_format") != SLOT_CHECKPOINT_FORMAT:
+            raise RuntimeError("Unsupported slot checkpoint format: {}".format(path))
+        slot_number = int(checkpoint.get("slot_number", 0))
+        if slot_number < 1 or slot_number > slot_count or slot_number in seen_slots:
+            raise RuntimeError(
+                "Invalid or duplicate slot_number={} in {}".format(slot_number, path)
+            )
+        seen_slots.add(slot_number)
+        for field in metadata_fields:
+            if checkpoint.get(field) != first.get(field):
+                raise RuntimeError(
+                    "Slot checkpoint metadata mismatch for {} in {}".format(field, path)
+                )
+
+        state = checkpoint_state_dict(checkpoint)
+        current_shared = {}
+        current_slot = {}
+        found_groups = set()
+        for key, value in state.items():
+            match = _SLOT_PARAMETER_KEY.match(str(key))
+            if match is None:
+                current_shared[key] = value
+                continue
+            if int(match.group(2)) != slot_number - 1:
+                raise RuntimeError(
+                    "Slot checkpoint {} contains weights for another slot: {}".format(
+                        path, key
+                    )
+                )
+            current_slot[key] = value
+            found_groups.add(match.group(1))
+        if found_groups != _SLOT_PARAMETER_GROUPS:
+            raise RuntimeError(
+                "Slot checkpoint {} has incomplete slot groups: {}".format(
+                    path, sorted(found_groups)
+                )
+            )
+
+        if shared_state is None:
+            shared_state = current_shared
+        else:
+            if set(current_shared) != set(shared_state):
+                raise RuntimeError("Shared model parameter keys differ between slot checkpoints")
+            for key, value in current_shared.items():
+                reference = shared_state[key]
+                if torch.is_tensor(reference) and torch.is_tensor(value):
+                    equal = torch.equal(reference, value)
+                else:
+                    equal = reference == value
+                if not equal:
+                    raise RuntimeError(
+                        "Shared model parameter {!r} differs between slot checkpoints".format(key)
+                    )
+        merged_state.update(current_slot)
+
+    expected_slots = set(range(1, slot_count + 1))
+    if seen_slots != expected_slots:
+        raise RuntimeError(
+            "Slot checkpoint bundle is incomplete: expected={}, got={}".format(
+                sorted(expected_slots), sorted(seen_slots)
+            )
+        )
+    merged_state.update(shared_state or {})
+    merged = dict(first)
+    merged.pop("slot_number", None)
+    merged.pop("slot_checkpoint_format", None)
+    merged["model_state_dict"] = merged_state
+    return merged
 
 
 def build_model_from_checkpoint(

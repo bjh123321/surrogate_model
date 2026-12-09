@@ -9,7 +9,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 from surrogate_model.utils.model_artifacts import atomic_write_json, load_json
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MODEL_INVENTORY_NAME = "models_manifest.json"
 TRAINING_FAILURES_NAME = "training_failures.json"
 FDR_COMPONENT_TARGETS = {
@@ -106,7 +106,10 @@ def model_entry(
         components[component] = {
             "slot_units": [1, 2, 3],
             "target_names": list(target_names),
-            "checkpoint": f"{component_dir}/model.pth",
+            "checkpoint": f"{component_dir}/model_slot1.pth",
+            "slot_checkpoints": [
+                f"{component_dir}/model_slot{slot}.pth" for slot in (1, 2, 3)
+            ],
             "normalizer_input": selected_input,
             "normalizer_output": selected_output,
             "normalizer_input_sim": f"{component_dir}/Normalizer_Input_Sim.pth",
@@ -318,12 +321,21 @@ def copy_parent_model_directories_remapped(
                 if old_checkpoint else ""
             )
             for key, value in list(component_entry.items()):
-                if not isinstance(value, str):
-                    continue
-                if value.startswith(old_relative + "/"):
-                    component_entry[key] = new_relative + value[len(old_relative):]
-                elif value.startswith(old_fix_relative + "/"):
-                    component_entry[key] = new_fix_relative + value[len(old_fix_relative):]
+                if isinstance(value, str):
+                    if value.startswith(old_relative + "/"):
+                        component_entry[key] = new_relative + value[len(old_relative):]
+                    elif value.startswith(old_fix_relative + "/"):
+                        component_entry[key] = new_fix_relative + value[len(old_fix_relative):]
+                elif key == "slot_checkpoints" and isinstance(value, list):
+                    remapped = []
+                    for slot_path in value:
+                        slot_path = str(slot_path)
+                        if slot_path.startswith(old_relative + "/"):
+                            slot_path = new_relative + slot_path[len(old_relative):]
+                        elif slot_path.startswith(old_fix_relative + "/"):
+                            slot_path = new_fix_relative + slot_path[len(old_fix_relative):]
+                        remapped.append(slot_path)
+                    component_entry[key] = remapped
 
             if old_component_relative and not (
                 old_component_relative == old_relative

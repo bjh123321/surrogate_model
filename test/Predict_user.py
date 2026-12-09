@@ -12,7 +12,10 @@ import pandas as pd
 import torch
 from scipy.signal import lfilter
 
-from surrogate_model.models.checkpoint_utils import build_model_from_checkpoint
+from surrogate_model.models.checkpoint_utils import (
+    build_model_from_checkpoint,
+    load_slot_checkpoint_bundle,
+)
 from surrogate_model.data.normalizer import Normalizer
 from surrogate_model.data.xlsx_utils import load_signal_type_rows
 from surrogate_model.test.residue_pred import build_BA_from_residues
@@ -639,7 +642,21 @@ class ExcitationChannelModelRegistry:
                     f"Inventory FDR component {component!r} target mismatch: "
                     f"expected={list(expected_targets)}, got={component_entry.get('target_names')}"
                 )
-            checkpoint_path = self.version_dir / component_entry["checkpoint"]
+            slot_checkpoint_values = component_entry.get("slot_checkpoints")
+            if slot_checkpoint_values:
+                checkpoint_paths = [
+                    self.version_dir / value for value in slot_checkpoint_values
+                ]
+                checkpoint = load_slot_checkpoint_bundle(checkpoint_paths)
+                checkpoint_path = checkpoint_paths[0]
+            else:
+                checkpoint_path = self.version_dir / component_entry["checkpoint"]
+                try:
+                    checkpoint = torch.load(
+                        checkpoint_path, map_location="cpu", weights_only=True
+                    )
+                except TypeError:
+                    checkpoint = torch.load(checkpoint_path, map_location="cpu")
             input_normalizer_path = self.version_dir / component_entry["normalizer_input"]
             sim_output_path = self.version_dir / component_entry.get(
                 "normalizer_output_sim", component_entry["normalizer_output"]
@@ -648,10 +665,6 @@ class ExcitationChannelModelRegistry:
             real_output_path = (
                 None if not real_output_value else self.version_dir / real_output_value
             )
-            try:
-                checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-            except TypeError:
-                checkpoint = torch.load(checkpoint_path, map_location="cpu")
             selected_model = build_model_from_checkpoint(
                 checkpoint, device=self.device, checkpoint_path=checkpoint_path
             )

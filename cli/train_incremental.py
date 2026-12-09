@@ -22,7 +22,10 @@ from surrogate_model.config import Config
 from surrogate_model.data.OE_BATCH_PROCESS import batch_process_split
 from surrogate_model.data.io import parse_rows_to_struct, read_real_dataset
 from surrogate_model.data.normalizer import canonical_pole_target, canonical_residue_target
-from surrogate_model.models.checkpoint_utils import restore_model_config_from_checkpoint
+from surrogate_model.models.checkpoint_utils import (
+    load_slot_checkpoint_bundle,
+    restore_model_config_from_checkpoint,
+)
 from surrogate_model.cli.train import (
     _apply_component_training_cli,
     _resolve_component_selection,
@@ -195,13 +198,19 @@ def _restore_parent_configuration(
     cfg = Config()
     training_path = base_version_dir / "training_config.json"
     checkpoint_path = base_version_dir / f"{base_version_dir.name}.pth"
+    checkpoint_paths = None
     if parent_inventory is not None and parent_inventory.get("models"):
         representative = parent_inventory["models"][0]
         frequency = representative.get("components", {}).get("frequency")
         if not frequency:
             raise RuntimeError("Parent model inventory has no FDR frequency component")
         training_path = base_version_dir / frequency["training_config"]
-        checkpoint_path = base_version_dir / frequency["checkpoint"]
+        slot_values = frequency.get("slot_checkpoints")
+        if slot_values:
+            checkpoint_paths = [base_version_dir / value for value in slot_values]
+            checkpoint_path = checkpoint_paths[0]
+        else:
+            checkpoint_path = base_version_dir / frequency["checkpoint"]
     if training_path.is_file():
         parent_training = load_json(training_path)
         model = parent_training.get("model", {})
@@ -262,7 +271,13 @@ def _restore_parent_configuration(
 
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Parent checkpoint does not exist: {checkpoint_path}")
-    checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    if checkpoint_paths:
+        checkpoint = load_slot_checkpoint_bundle(checkpoint_paths)
+    else:
+        try:
+            checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        except TypeError:
+            checkpoint = torch.load(checkpoint_path, map_location="cpu")
     if isinstance(checkpoint, dict):
         cfg = restore_model_config_from_checkpoint(checkpoint, use_lora=False)
     cfg.use_lora = False
@@ -515,6 +530,12 @@ def _set_fixnn_component_paths(component_entry: dict, fix_component_dir: str) ->
             component_entry[field] = "{}/{}".format(
                 fix_component_dir, Path(str(value)).name
             )
+    slot_values = component_entry.get("slot_checkpoints")
+    if isinstance(slot_values, list):
+        component_entry["slot_checkpoints"] = [
+            "{}/{}".format(fix_component_dir, Path(str(value)).name)
+            for value in slot_values
+        ]
     return component_entry
 
 
@@ -957,9 +978,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     raise RuntimeError(
                         "Parent model inventory is missing FDR component {!r}".format(component)
                     )
-                parent_checkpoint = (
-                    base_version_dir / parent_component_entry["checkpoint"]
-                )
+                parent_slot_values = parent_component_entry.get("slot_checkpoints")
+                if parent_slot_values:
+                    parent_checkpoint_paths = [
+                        base_version_dir / value for value in parent_slot_values
+                    ]
+                else:
+                    parent_checkpoint = (
+                        base_version_dir / parent_component_entry["checkpoint"]
+                    )
                 normalizer_paths = {
                     "input_sim": parent_component_entry.get("normalizer_input_sim")
                     or parent_component_entry.get("normalizer_input"),
@@ -972,7 +999,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 }
                 component_cfg = copy.deepcopy(combo_cfg)
                 component_cfg._incremental_selected_slots = list(slot_indices)
-                component_cfg._incremental_parent_checkpoint = str(parent_checkpoint)
+                if parent_slot_values:
+                    component_cfg._incremental_parent_checkpoints = [
+                        str(path) for path in parent_checkpoint_paths
+                    ]
+                else:
+                    component_cfg._incremental_parent_checkpoint = str(parent_checkpoint)
                 component_cfg._incremental_parent_normalizers = {
                     name: str(base_version_dir / relative_path)
                     for name, relative_path in normalizer_paths.items()
@@ -985,7 +1017,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "sim_dataset_fingerprint": sim_manifest["dataset_fingerprint"],
                     "fidelity_mode": fidelity_mode,
                     "prediction_output": prediction_output,
-                    "model_filename": "model.pth",
+                    "model_filename": "model_slot1.pth",
+                    "model_filenames": ["model_slot1.pth", "model_slot2.pth", "model_slot3.pth"],
                     "parent_model_version": base_model_version,
                     "parent_dataset_fingerprint": (
                         None if parent_manifest is None

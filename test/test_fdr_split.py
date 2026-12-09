@@ -619,7 +619,12 @@ def test_inventory_entry_lists_all_four_component_artifacts():
         status="trained",
     )
     assert tuple(entry["components"]) == tuple(FDR_COMPONENT_TARGETS)
-    assert entry["components"]["frequency"]["checkpoint"] == "FXD_DC/LVT1/frequency/model.pth"
+    assert entry["components"]["frequency"]["checkpoint"] == "FXD_DC/LVT1/frequency/model_slot1.pth"
+    assert entry["components"]["frequency"]["slot_checkpoints"] == [
+        "FXD_DC/LVT1/frequency/model_slot1.pth",
+        "FXD_DC/LVT1/frequency/model_slot2.pth",
+        "FXD_DC/LVT1/frequency/model_slot3.pth",
+    ]
     assert entry["components"]["frequency"]["normalizer_input_sim"] == (
         "FXD_DC/LVT1/frequency/Normalizer_Input_Sim.pth"
     )

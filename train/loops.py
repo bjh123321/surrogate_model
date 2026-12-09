@@ -20,7 +20,11 @@ from surrogate_model.models.blocks import (
     TargetMultifidelityMFDNN,
     count_parameter_groups,
 )
-from surrogate_model.models.checkpoint_utils import checkpoint_state_dict
+from surrogate_model.models.checkpoint_utils import (
+    checkpoint_state_dict,
+    load_slot_checkpoint_bundle,
+    save_slot_checkpoint_bundle,
+)
 from surrogate_model.train.dataloaders import (
     build_dataloaders,
     build_low_fidelity_dataloader,
@@ -483,13 +487,21 @@ def _save_deploy_artifacts(args, out_dir: Path, model_core, in_norm, out_norm, e
             }
         )
     payload.update(dict(getattr(args, "checkpoint_metadata", {}) or {}))
-    torch.save(payload, model_save_path)
+    slot_checkpointed = bool(payload["independent_slots"])
+    if slot_checkpointed:
+        slot_paths = save_slot_checkpoint_bundle(payload, model_save_path.parent)
+        model_save_path = slot_paths[0]
+    else:
+        torch.save(payload, model_save_path)
     deploy_model_save_path = getattr(args, "deploy_model_save_path", "")
     if deploy_model_save_path:
         deploy_model_save_path = Path(deploy_model_save_path)
-        if deploy_model_save_path != model_save_path:
+        if deploy_model_save_path.parent != model_save_path.parent:
             deploy_model_save_path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(payload, deploy_model_save_path)
+            if slot_checkpointed:
+                save_slot_checkpoint_bundle(payload, deploy_model_save_path.parent)
+            else:
+                torch.save(payload, deploy_model_save_path)
     deploy_normalizer_dir = getattr(args, "deploy_normalizer_dir", "")
     if deploy_normalizer_dir:
         deploy_normalizer_dir = Path(deploy_normalizer_dir)
@@ -545,26 +557,41 @@ def _initialize_incremental_component_model(model, cfg):
         raise ValueError(
             "Incremental slot indices must be zero-based and within [0, K_max)"
         )
+    raw_parent_paths = getattr(cfg, "_incremental_parent_checkpoints", None)
     parent_checkpoint_path = getattr(cfg, "_incremental_parent_checkpoint", None)
-    if not parent_checkpoint_path:
+    if raw_parent_paths:
+        parent_checkpoint_paths = [Path(path) for path in raw_parent_paths]
+        missing_paths = [path for path in parent_checkpoint_paths if not path.is_file()]
+        if missing_paths:
+            raise FileNotFoundError(
+                "Parent slot checkpoint files do not exist: {}".format(missing_paths)
+            )
+    elif parent_checkpoint_path:
+        parent_checkpoint_path = Path(parent_checkpoint_path)
+        if not parent_checkpoint_path.is_file():
+            raise FileNotFoundError(
+                "Parent component checkpoint does not exist: {}".format(parent_checkpoint_path)
+            )
+        parent_checkpoint_paths = None
+    else:
         raise RuntimeError(
             "Slot-selective incremental training requires the parent component checkpoint"
-        )
-    parent_checkpoint_path = Path(parent_checkpoint_path)
-    if not parent_checkpoint_path.is_file():
-        raise FileNotFoundError(
-            "Parent component checkpoint does not exist: {}".format(parent_checkpoint_path)
         )
     random_state = {
         key: value.detach().clone()
         for key, value in model.state_dict().items()
     }
-    try:
-        checkpoint = torch.load(
-            parent_checkpoint_path, map_location="cpu", weights_only=True
-        )
-    except TypeError:
-        checkpoint = torch.load(parent_checkpoint_path, map_location="cpu")
+    if parent_checkpoint_paths is not None:
+        checkpoint = load_slot_checkpoint_bundle(parent_checkpoint_paths)
+        parent_label = [str(path) for path in parent_checkpoint_paths]
+    else:
+        try:
+            checkpoint = torch.load(
+                parent_checkpoint_path, map_location="cpu", weights_only=True
+            )
+        except TypeError:
+            checkpoint = torch.load(parent_checkpoint_path, map_location="cpu")
+        parent_label = str(parent_checkpoint_path)
     parent_state = checkpoint_state_dict(checkpoint)
     model.load_state_dict(parent_state, strict=True)
     inherited_state = model.state_dict()
@@ -585,7 +612,7 @@ def _initialize_incremental_component_model(model, cfg):
     model.load_state_dict(inherited_state, strict=True)
     print(
         "[INITIALIZATION] parent={} random_slots={}".format(
-            parent_checkpoint_path, [slot + 1 for slot in selected_slots]
+            parent_label, [slot + 1 for slot in selected_slots]
         ),
         flush=True,
     )

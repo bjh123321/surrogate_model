@@ -17,6 +17,10 @@ import torch
 import torch.distributed as dist
 
 from surrogate_model.config import Config
+from surrogate_model.models.checkpoint_utils import (
+    load_slot_checkpoint_bundle,
+    save_slot_checkpoint_bundle,
+)
 from surrogate_model.data.io import parse_rows_to_struct, read_real_dataset
 from surrogate_model.data.normalizer import canonical_pole_target, canonical_residue_target
 from surrogate_model.train.dataloaders import split_single_fidelity_rows
@@ -439,9 +443,8 @@ def _resume_component_ready(
 ) -> Tuple[bool, str]:
     try:
         required = [
-            "model.pth", "Normalizer_Input_Sim.pth",
-            "Normalizer_Output_Sim.pth", "training_config.json",
-            "train_log.csv", "slot_support.json",
+            "Normalizer_Input_Sim.pth", "Normalizer_Output_Sim.pth",
+            "training_config.json", "train_log.csv", "slot_support.json",
         ]
         if required_profile_version is not None and int(required_profile_version) >= 6:
             required.append("sim_slot_outlier_filter.json")
@@ -454,9 +457,25 @@ def _resume_component_ready(
         missing = [name for name in required if not (component_dir / name).is_file()]
         if missing:
             return False, f"missing {', '.join(missing)}"
-        checkpoint = _load_torch_artifact(component_dir / "model.pth")
+        slot_paths = [
+            component_dir / "model_slot{}.pth".format(slot) for slot in (1, 2, 3)
+        ]
+        legacy_checkpoint_path = component_dir / "model.pth"
+        if all(path.is_file() for path in slot_paths):
+            checkpoint = load_slot_checkpoint_bundle(slot_paths)
+        elif legacy_checkpoint_path.is_file():
+            legacy_checkpoint = _load_torch_artifact(legacy_checkpoint_path)
+            if not isinstance(legacy_checkpoint, dict) or "model_state_dict" not in legacy_checkpoint:
+                return False, "legacy checkpoint has no model_state_dict"
+            if not bool(legacy_checkpoint.get("independent_slots", False)):
+                return False, "legacy checkpoint does not contain independent slot networks"
+            save_slot_checkpoint_bundle(legacy_checkpoint, component_dir)
+            checkpoint = load_slot_checkpoint_bundle(slot_paths)
+        else:
+            missing_slots = [path.name for path in slot_paths if not path.is_file()]
+            return False, "missing slot checkpoints: {}".format(", ".join(missing_slots))
         if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
-            return False, "checkpoint has no model_state_dict"
+            return False, "slot checkpoint bundle has no model_state_dict"
         if checkpoint.get("model_type") != "TargetMultifidelityMFDNN":
             return False, "checkpoint is not TargetMultifidelityMFDNN"
         if required_profile_version is not None and int(required_profile_version) >= 10:
@@ -1215,7 +1234,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ),
             "fidelity_mode": fidelity_mode,
             "prediction_output": "high" if combo_rows else "low",
-            "model_filename": "model.pth",
+            "model_filename": "model_slot1.pth",
+            "model_filenames": ["model_slot1.pth", "model_slot2.pth", "model_slot3.pth"],
             "excitation_id": excitation_id,
             "excitation_name": excitation_name(excitation_id),
             "channel_id": channel_id,

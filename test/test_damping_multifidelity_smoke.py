@@ -86,9 +86,17 @@ def test_damping_multifidelity_training_smoke():
         )
         assert math.isfinite(best)
         assert len(train_history) == 2
-        checkpoint = torch.load(out_dir / "model.pth", map_location="cpu", weights_only=True)
+        from surrogate_model.models.checkpoint_utils import (
+            build_model_from_checkpoint,
+            load_slot_checkpoint_bundle,
+        )
+        slot_paths = [
+            out_dir / "model_slot{}.pth".format(slot) for slot in (1, 2, 3)
+        ]
+        assert all(path.is_file() for path in slot_paths)
+        assert not (out_dir / "model.pth").exists()
+        checkpoint = load_slot_checkpoint_bundle(slot_paths)
         assert checkpoint["independent_slots"] is True
-        from surrogate_model.models.checkpoint_utils import build_model_from_checkpoint
         restored = build_model_from_checkpoint(checkpoint)
         assert len(restored.low.slots) == 3
         assert {

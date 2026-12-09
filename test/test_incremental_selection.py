@@ -60,31 +60,35 @@ def main():
         ):
             path = final_dir / component
             path.mkdir(parents=True, exist_ok=True)
-            (path / "model.pth").write_text(content, encoding="utf-8")
+            for slot in (1, 2, 3):
+                (path / "model_slot{}.pth".format(slot)).write_text(
+                    "{}-{}".format(content, slot), encoding="utf-8"
+                )
         for component, content in (
             ("damping", "new-damping"),
             ("residue_phase", "new-phase"),
         ):
             path = staging_dir / component
             path.mkdir(parents=True, exist_ok=True)
-            (path / "model.pth").write_text(content, encoding="utf-8")
+            for slot in (1, 2, 3):
+                (path / "model_slot{}.pth".format(slot)).write_text(
+                    "{}-{}".format(content, slot), encoding="utf-8"
+                )
 
         _replace_selected_component_directories(
             staging_dir, final_dir, ("damping", "residue_phase")
         )
 
-        assert (final_dir / "frequency" / "model.pth").read_text(
-            encoding="utf-8"
-        ) == "old-frequency"
-        assert (final_dir / "residue_magnitude" / "model.pth").read_text(
-            encoding="utf-8"
-        ) == "old-magnitude"
-        assert (final_dir / "damping" / "model.pth").read_text(
-            encoding="utf-8"
-        ) == "new-damping"
-        assert (final_dir / "residue_phase" / "model.pth").read_text(
-            encoding="utf-8"
-        ) == "new-phase"
+        for component, expected in (
+            ("frequency", "old-frequency"),
+            ("residue_magnitude", "old-magnitude"),
+            ("damping", "new-damping"),
+            ("residue_phase", "new-phase"),
+        ):
+            for slot in (1, 2, 3):
+                assert (
+                    final_dir / component / "model_slot{}.pth".format(slot)
+                ).read_text(encoding="utf-8") == "{}-{}".format(expected, slot)
         assert not (staging_dir / "damping").exists()
         assert not (final_dir.parent / ".LHT1.component_backup").exists()
 

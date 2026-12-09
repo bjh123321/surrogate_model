@@ -69,13 +69,19 @@ def test_fixnn_component_directory_is_inherited_and_manifest_path_is_preserved()
         for component in FDR_COMPONENT_TARGETS:
             component_dir = standard_dir / component
             component_dir.mkdir(parents=True)
-            (component_dir / "model.pth").write_text(component, encoding="utf-8")
+            for slot in (1, 2, 3):
+                (component_dir / "model_slot{}.pth".format(slot)).write_text(
+                    "{}-{}".format(component, slot), encoding="utf-8"
+                )
 
         fix_component_dir = (
             parent_dir / "FixNN" / "FXD_FDC" / "LVT1" / "damping"
         )
         fix_component_dir.mkdir(parents=True)
-        (fix_component_dir / "model.pth").write_text("fixed damping", encoding="utf-8")
+        for slot in (1, 2, 3):
+            (fix_component_dir / "model_slot{}.pth".format(slot)).write_text(
+                "fixed damping-{}".format(slot), encoding="utf-8"
+            )
 
         entry = model_entry(
             excitation_id=0,
@@ -84,8 +90,12 @@ def test_fixnn_component_directory_is_inherited_and_manifest_path_is_preserved()
             status="corrected",
         )
         entry["components"]["damping"]["checkpoint"] = (
-            "FixNN/FXD_FDC/LVT1/damping/model.pth"
+            "FixNN/FXD_FDC/LVT1/damping/model_slot1.pth"
         )
+        entry["components"]["damping"]["slot_checkpoints"] = [
+            "FixNN/FXD_FDC/LVT1/damping/model_slot{}.pth".format(slot)
+            for slot in (1, 2, 3)
+        ]
         inventory = {"model_version": "M0.80", "models": [entry]}
 
         copied, rebuild = copy_parent_model_directories_remapped(
@@ -97,11 +107,15 @@ def test_fixnn_component_directory_is_inherited_and_manifest_path_is_preserved()
 
         assert rebuild == []
         assert (
-            new_dir / "FixNN" / "FXD_FDC" / "LVT1" / "damping" / "model.pth"
-        ).read_text(encoding="utf-8") == "fixed damping"
+            new_dir / "FixNN" / "FXD_FDC" / "LVT1" / "damping" / "model_slot1.pth"
+        ).read_text(encoding="utf-8") == "fixed damping-1"
         assert copied[0]["components"]["damping"]["checkpoint"] == (
-            "FixNN/FXD_FDC/LVT1/damping/model.pth"
+            "FixNN/FXD_FDC/LVT1/damping/model_slot1.pth"
         )
+        assert copied[0]["components"]["damping"]["slot_checkpoints"] == [
+            "FixNN/FXD_FDC/LVT1/damping/model_slot{}.pth".format(slot)
+            for slot in (1, 2, 3)
+        ]
 
 
 def _small_config():
