@@ -6,6 +6,7 @@ import torch
 
 from surrogate_model.cli.train_incremental import (
     _filter_error_selection_by_real_slots,
+    _format_fixnn_text,
     _read_error_selection,
 )
 from surrogate_model.config import Config
@@ -13,21 +14,32 @@ from surrogate_model.models.blocks import TargetMultifidelityMFDNN
 from surrogate_model.train.loops import _initialize_incremental_component_model
 from surrogate_model.utils.excitation_channel_models import (
     FDR_COMPONENT_TARGETS,
+    configure_channel_names,
     copy_parent_model_directories_remapped,
     model_entry,
+)
+from surrogate_model.utils.channel_schema import (
+    LEGACY_CHANNEL_NAMES,
+    SIM_ONLY_CHANNEL_NAMES,
 )
 
 
 def test_error_files_select_component_slots_and_a_maps_to_both_residue_heads():
     with TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
+        channel_names = ("LVT1",) + tuple(sorted(SIM_ONLY_CHANNEL_NAMES))
         schema = SimpleNamespace(
-            id_by_name={"LVT1": 0},
-            channel_names=("LVT1",),
+            id_by_name={name: index for index, name in enumerate(channel_names)},
+            channel_names=channel_names,
+        )
+        sim_only_error_rows = "".join(
+            "3.0,0.90,{},99.0,99.0,99.0\n".format(name)
+            for name in sorted(SIM_ONLY_CHANNEL_NAMES)
         )
         (root / "ERROR_VF_H0300_FXD_FDC.dat").write_text(
             "H,M,ch,err1,err2,err3\n"
-            "3.0,0.90,LVT1,10.1,10.0,nan\n",
+            "3.0,0.90,LVT1,10.1,10.0,nan\n"
+            + sim_only_error_rows,
             encoding="utf-8",
         )
         (root / "ERROR_VG_H0300_FXD_FDC.dat").write_text(
@@ -44,6 +56,7 @@ def test_error_files_select_component_slots_and_a_maps_to_both_residue_heads():
         selection, file_count = _read_error_selection(root, schema)
 
         assert file_count == 3
+        assert set(selection) == {(0, 0)}
         assert selection[(0, 0)]["frequency"] == {0}
         assert selection[(0, 0)]["damping"] == {1}
         assert selection[(0, 0)]["residue_magnitude"] == {2}
@@ -60,7 +73,7 @@ def test_error_files_select_component_slots_and_a_maps_to_both_residue_heads():
         }
 
 
-def test_fixnn_component_directory_is_inherited_and_manifest_path_is_preserved():
+def test_legacy_fixnn_component_is_migrated_into_standard_component_directory():
     with TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         parent_dir = root / "M0.80"
@@ -74,12 +87,12 @@ def test_fixnn_component_directory_is_inherited_and_manifest_path_is_preserved()
                     "{}-{}".format(component, slot), encoding="utf-8"
                 )
 
-        fix_component_dir = (
+        legacy_fix_component_dir = (
             parent_dir / "FixNN" / "FXD_FDC" / "LVT1" / "damping"
         )
-        fix_component_dir.mkdir(parents=True)
+        legacy_fix_component_dir.mkdir(parents=True)
         for slot in (1, 2, 3):
-            (fix_component_dir / "model_slot{}.pth".format(slot)).write_text(
+            (legacy_fix_component_dir / "model_slot{}.pth".format(slot)).write_text(
                 "fixed damping-{}".format(slot), encoding="utf-8"
             )
 
@@ -107,15 +120,39 @@ def test_fixnn_component_directory_is_inherited_and_manifest_path_is_preserved()
 
         assert rebuild == []
         assert (
-            new_dir / "FixNN" / "FXD_FDC" / "LVT1" / "damping" / "model_slot1.pth"
+            new_dir / "FXD_FDC" / "LVT1" / "damping" / "model_slot1.pth"
         ).read_text(encoding="utf-8") == "fixed damping-1"
         assert copied[0]["components"]["damping"]["checkpoint"] == (
-            "FixNN/FXD_FDC/LVT1/damping/model_slot1.pth"
+            "FXD_FDC/LVT1/damping/model_slot1.pth"
         )
         assert copied[0]["components"]["damping"]["slot_checkpoints"] == [
-            "FixNN/FXD_FDC/LVT1/damping/model_slot{}.pth".format(slot)
+            "FXD_FDC/LVT1/damping/model_slot{}.pth".format(slot)
             for slot in (1, 2, 3)
         ]
+        assert not (new_dir / "FixNN").exists()
+
+
+def test_fixnn_text_lists_real_channel_names_and_parameter_slots_only():
+    configure_channel_names(["LVT1", "LVT2"])
+    try:
+        selection = {
+            (1, 0): {
+                "frequency": {1},
+                "residue_magnitude": {0},
+                "residue_phase": {0},
+            },
+            (1, 1): {"damping": {2}},
+        }
+        assert _format_fixnn_text(selection) == (
+            "FXD_DC\n"
+            "  LVT1:\n"
+            "    F: Slot2\n"
+            "    A: Slot1\n"
+            "  LVT2:\n"
+            "    G: Slot3\n"
+        )
+    finally:
+        configure_channel_names(LEGACY_CHANNEL_NAMES)
 
 
 def _small_config():
@@ -199,7 +236,8 @@ def test_missing_parent_sim_only_combination_is_ignored_without_extra_error():
 
 if __name__ == "__main__":
     test_error_files_select_component_slots_and_a_maps_to_both_residue_heads()
-    test_fixnn_component_directory_is_inherited_and_manifest_path_is_preserved()
+    test_legacy_fixnn_component_is_migrated_into_standard_component_directory()
+    test_fixnn_text_lists_real_channel_names_and_parameter_slots_only()
     test_incremental_initialization_randomizes_only_selected_slot()
     test_missing_parent_sim_only_combination_is_ignored_without_extra_error()
-    print("automatic ERROR selection, FixNN inheritance, and slot initialization: PASS")
+    print("automatic ERROR selection, FixNN.txt, legacy migration, and slot initialization: PASS")

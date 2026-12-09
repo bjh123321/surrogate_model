@@ -50,6 +50,7 @@ from surrogate_model.utils.model_artifacts import (
 )
 from surrogate_model.utils.channel_schema import (
     LEGACY_CHANNEL_NAMES,
+    SIM_ONLY_CHANNEL_NAMES,
     channel_detail_path_from_ini,
     channel_names_present,
     load_channel_schema,
@@ -97,7 +98,7 @@ def _parse_int_list(raw: str) -> List[int]:
 def _run_incremental_component_tasks(
     tasks: List[dict], parallel_workers: int, *, worker=None
 ):
-    """Yield component-worker results; each task writes one component in FixNN."""
+    """Yield component-worker results; each task writes one staged component."""
     worker = _train_component_worker if worker is None else worker
     worker_count = int(parallel_workers)
     if worker_count <= 0:
@@ -479,6 +480,9 @@ def _read_error_selection(error_dir: Path, schema) -> Tuple[Dict[Tuple[int, int]
                         continue
                 if not 0 <= int(channel_id) < len(schema.channel_names):
                     continue
+                channel_name_value = str(schema.channel_names[int(channel_id)])
+                if channel_name_value in SIM_ONLY_CHANNEL_NAMES:
+                    continue
                 for slot_index in range(3):
                     try:
                         error_value = float(row.get("err{}".format(slot_index + 1), ""))
@@ -511,32 +515,44 @@ def _filter_error_selection_by_real_slots(selection, correction_parsed):
     return filtered
 
 
-def _set_fixnn_component_paths(component_entry: dict, fix_component_dir: str) -> dict:
-    path_fields = (
-        "checkpoint",
-        "normalizer_input",
-        "normalizer_output",
-        "normalizer_input_sim",
-        "normalizer_output_sim",
-        "normalizer_input_real",
-        "normalizer_output_real",
-        "training_config",
-        "train_log",
-        "slot_support",
-    )
-    for field in path_fields:
-        value = component_entry.get(field)
-        if value:
-            component_entry[field] = "{}/{}".format(
-                fix_component_dir, Path(str(value)).name
-            )
-    slot_values = component_entry.get("slot_checkpoints")
-    if isinstance(slot_values, list):
-        component_entry["slot_checkpoints"] = [
-            "{}/{}".format(fix_component_dir, Path(str(value)).name)
-            for value in slot_values
-        ]
-    return component_entry
+def _format_fixnn_text(selection: Dict[Tuple[int, int], Dict[str, set]]) -> str:
+    """Render only real-data over-limit slots, grouped by excitation and channel."""
+    parameter_slots: Dict[Tuple[int, int], Dict[str, set]] = {}
+    for key, components in selection.items():
+        labels: Dict[str, set] = {}
+        if components.get("frequency"):
+            labels["F"] = set(components["frequency"])
+        if components.get("damping"):
+            labels["G"] = set(components["damping"])
+        residue_slots = set(components.get("residue_magnitude", set()))
+        residue_slots.update(components.get("residue_phase", set()))
+        if residue_slots:
+            labels["A"] = residue_slots
+        if labels:
+            parameter_slots[(int(key[0]), int(key[1]))] = labels
+
+    if not parameter_slots:
+        return "无超限槽位。\n"
+
+    lines = []
+    excitation_ids = sorted({key[0] for key in parameter_slots})
+    for excitation_id in excitation_ids:
+        lines.append(excitation_name(excitation_id))
+        channel_keys = sorted(
+            key for key in parameter_slots if key[0] == excitation_id
+        )
+        for _, channel_id in channel_keys:
+            lines.append("  {}:".format(channel_name(channel_id)))
+            labels = parameter_slots[(excitation_id, channel_id)]
+            for label in ("F", "G", "A"):
+                slots = labels.get(label)
+                if slots:
+                    slot_text = ", ".join(
+                        "Slot{}".format(slot + 1) for slot in sorted(slots)
+                    )
+                    lines.append("    {}: {}".format(label, slot_text))
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -900,12 +916,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             row for row in parsed_rows
             if int(row.exc_id) == excitation_id and int(row.ch_id) == channel_id
         ]
-        fix_combo_dir = (
-            new_version_dir
-            / "FixNN"
-            / excitation_name(excitation_id)
-            / channel_name(channel_id)
+        final_combo_dir = new_version_dir / parent_entry["relative_dir"]
+        staging_combo_dir = final_combo_dir.parent / (
+            ".{}.incremental_staging".format(final_combo_dir.name)
         )
+        if staging_combo_dir.exists():
+            shutil.rmtree(staging_combo_dir)
         print(
             "========== Slot correction {}/{}: {} selected={} ==========".format(
                 index,
@@ -951,13 +967,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             }
             fidelity_mode = "multifidelity"
             prediction_output = "high"
-            fix_combo_relative = "FixNN/{}/{}".format(
-                excitation_name(excitation_id), channel_name(channel_id)
-            )
             combination_states[key] = {
                 "label": label,
-                "fix_combo_dir": fix_combo_dir,
-                "fix_combo_relative": fix_combo_relative,
+                "staging_combo_dir": staging_combo_dir,
+                "final_combo_dir": final_combo_dir,
                 "has_parent": True,
                 "row_count": len(combo_rows),
                 "sim_row_count": len(combo_sim_rows),
@@ -1012,7 +1025,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 }
                 dataset_metadata = {
                     "manifest": manifest,
-                    "dataset_manifest_path": "../../../../dataset_manifest.json",
+                    "dataset_manifest_path": "../../../dataset_manifest.json",
                     "training_mode": "slot_selective_incremental_correction",
                     "sim_dataset_fingerprint": sim_manifest["dataset_fingerprint"],
                     "fidelity_mode": fidelity_mode,
@@ -1039,14 +1052,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "selected_components": [component],
                     "selected_slots": [slot + 1 for slot in slot_indices],
                     "target_names": list(FDR_COMPONENT_TARGETS[component]),
-                    "storage_directory": "{}/{}".format(fix_combo_relative, component),
+                    "storage_directory": "{}/{}".format(
+                        parent_entry["relative_dir"], component
+                    ),
                 }
                 print(
                     "[CORRECTION-QUEUE] {} / {} slots={} storage={}".format(
                         label,
                         component,
                         [slot + 1 for slot in slot_indices],
-                        fix_combo_dir / component,
+                        staging_combo_dir / component,
                     ),
                     flush=True,
                 )
@@ -1056,7 +1071,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "sim_parsed": combo_sim_rows,
                         "real_parsed": combo_rows,
                         "model_version": new_model_version,
-                        "version_dir": str(fix_combo_dir),
+                        "version_dir": str(staging_combo_dir),
                         "args": args,
                         "dataset_metadata": dataset_metadata,
                         "excitation_id": excitation_id,
@@ -1106,26 +1121,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             component for component, result in results.items() if result.get("ok")
         }
 
-        # Failed writes under FixNN must not replace the parent component that
-        # remains referenced by the inherited model inventory.
+        # Failed workers only touch the isolated staging directory, so the
+        # inherited component files in the new version remain unchanged.
         parent_entry = result_models[key]
-        for result in failed_results:
-            component = str(result["component"])
-            parent_component = parent_entry.get("components", {}).get(component, {})
-            parent_checkpoint = str(parent_component.get("checkpoint", ""))
-            parent_component_relative = (
-                Path(parent_checkpoint).parent.as_posix() if parent_checkpoint else ""
-            )
-            failed_dir = Path(state["fix_combo_dir"]) / component
-            if parent_component_relative.startswith("FixNN/"):
-                source = base_version_dir / parent_component_relative
-                if failed_dir.exists():
-                    shutil.rmtree(failed_dir)
-                if source.is_dir():
-                    failed_dir.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(source, failed_dir)
-            elif failed_dir.exists():
-                shutil.rmtree(failed_dir)
 
         if failed_results:
             details = "; ".join(
@@ -1165,7 +1163,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
 
         if not successful_components:
+            if state["staging_combo_dir"].exists():
+                shutil.rmtree(state["staging_combo_dir"])
             return
+
+        _replace_selected_component_directories(
+            state["staging_combo_dir"],
+            state["final_combo_dir"],
+            sorted(successful_components),
+        )
+        if state["staging_combo_dir"].exists():
+            shutil.rmtree(state["staging_combo_dir"])
 
         updated_item = model_entry(
             excitation_id=key[0],
@@ -1186,12 +1194,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 continue
             component_entry = updated_item["components"][component]
-            fix_component_relative = "{}/{}".format(
-                state["fix_combo_relative"], component
-            )
-            _set_fixnn_component_paths(
-                component_entry, fix_component_relative
-            )
             component_entry["fidelity_mode"] = state["fidelity_mode"]
             component_entry["prediction_output"] = state["prediction_output"]
 
@@ -1200,7 +1202,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "[CORRECTION-OK] {} components={} storage={}".format(
                 state["label"],
                 sorted(successful_components),
-                state["fix_combo_dir"],
+                state["final_combo_dir"],
             ),
             flush=True,
         )
@@ -1237,28 +1239,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             flush=True,
         )
 
-    if combination_states:
-        fixnn_records = []
-        for (excitation_id, channel_id), state in sorted(combination_states.items()):
-            for component, slots in sorted(state["component_slots"].items()):
-                result = state["results"].get(component, {})
-                fixnn_records.append(
-                    {
-                        "excitation": excitation_name(excitation_id),
-                        "channel": channel_name(channel_id),
-                        "component": component,
-                        "slots": [slot + 1 for slot in slots],
-                        "status": "trained" if result.get("ok") else "failed",
-                    }
-                )
-        atomic_write_json(
-            new_version_dir / "FixNN" / "selected_networks.json",
-            {
-                "parent_model_version": base_model_version,
-                "model_version": new_model_version,
-                "networks": fixnn_records,
-            },
-        )
+    fixnn_path = new_version_dir / "FixNN.txt"
+    fixnn_path.write_text(
+        _format_fixnn_text(selection_by_combo),
+        encoding="utf-8",
+    )
 
     write_incremental_inventory()
     print(

@@ -305,14 +305,11 @@ def copy_parent_model_directories_remapped(
         copied_item["channel_name"] = channel_name_value
         copied_item["relative_dir"] = new_relative
 
-        # Corrected component checkpoints are stored in FixNN and referenced
-        # directly by models_manifest.json.  Copy those persistent component
-        # directories as well as the ordinary inherited combination directory.
+        # Legacy parent versions may keep corrected components under FixNN.
+        # Migrate those artifacts into the ordinary component directory so new
+        # model versions no longer need a FixNN directory.
         old_fix_relative = "FixNN/{}/{}".format(
             old_excitation_value, channel_name_value
-        )
-        new_fix_relative = "FixNN/{}/{}".format(
-            excitation_name(target_key[0]), channel_name_value
         )
         for component_entry in copied_item.get("components", {}).values():
             old_checkpoint = component_entry.get("checkpoint")
@@ -325,7 +322,7 @@ def copy_parent_model_directories_remapped(
                     if value.startswith(old_relative + "/"):
                         component_entry[key] = new_relative + value[len(old_relative):]
                     elif value.startswith(old_fix_relative + "/"):
-                        component_entry[key] = new_fix_relative + value[len(old_fix_relative):]
+                        component_entry[key] = new_relative + value[len(old_fix_relative):]
                 elif key == "slot_checkpoints" and isinstance(value, list):
                     remapped = []
                     for slot_path in value:
@@ -333,7 +330,7 @@ def copy_parent_model_directories_remapped(
                         if slot_path.startswith(old_relative + "/"):
                             slot_path = new_relative + slot_path[len(old_relative):]
                         elif slot_path.startswith(old_fix_relative + "/"):
-                            slot_path = new_fix_relative + slot_path[len(old_fix_relative):]
+                            slot_path = new_relative + slot_path[len(old_fix_relative):]
                         remapped.append(slot_path)
                     component_entry[key] = remapped
 
@@ -350,13 +347,14 @@ def copy_parent_model_directories_remapped(
                 destination_component = Path(new_version_dir) / new_component_relative
                 if not source_component.is_dir():
                     raise FileNotFoundError(
-                        "Parent FixNN component directory is missing: {}".format(
+                        "Legacy parent corrected component directory is missing: {}".format(
                             source_component
                         )
                     )
-                if not destination_component.exists():
-                    destination_component.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(source_component, destination_component)
+                destination_component.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(
+                    source_component, destination_component, dirs_exist_ok=True
+                )
 
         copied_item["status"] = "inherited"
         copied_item["source_model_version"] = str(
