@@ -7,6 +7,7 @@ import csv
 import math
 import multiprocessing as mp
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -19,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from surrogate_model.config import Config
-from surrogate_model.data.OE_BATCH_PROCESS import batch_process_split
+from surrogate_model.data.OE_BATCH_PROCESS import batch_process_split, parse_HM_from_filename
 from surrogate_model.data.io import parse_rows_to_struct, read_real_dataset
 from surrogate_model.data.normalizer import canonical_pole_target, canonical_residue_target
 from surrogate_model.models.checkpoint_utils import (
@@ -444,7 +445,35 @@ def _resolve_error_directory(base_dir: Path) -> Path:
     return prediction_root / prediction_folder / "ERROR_PR_XGD"
 
 
-def _read_error_selection(error_dir: Path, schema) -> Tuple[Dict[Tuple[int, int], Dict[str, set]], int]:
+def _resolve_target_mach(base_dir: Path) -> float:
+    """Read the current prediction Mach from test/user_input_error.dat line 2."""
+    error_input_path = Path(base_dir).parent / "test" / "user_input_error.dat"
+    if not error_input_path.is_file():
+        raise FileNotFoundError(
+            "ERROR_user.py input file does not exist: {}".format(error_input_path)
+        )
+    with error_input_path.open("r", encoding="utf-8") as handle:
+        lines = [line.strip() for line in handle]
+    if len(lines) < 2 or not lines[1]:
+        raise ValueError(
+            "test/user_input_error.dat must contain a prediction output folder name on line 2"
+        )
+    prediction_folder = lines[1]
+    match = re.search(r"(?:^|_)slot_(\d+)_predict$", prediction_folder, flags=re.IGNORECASE)
+    if match is None:
+        match = re.search(r"(?:^|_)(\d{3})(?:_predict)?$", prediction_folder, flags=re.IGNORECASE)
+    if match is None:
+        raise ValueError(
+            "Cannot determine target Mach from prediction folder name: {}".format(
+                prediction_folder
+            )
+        )
+    return int(match.group(1)) / 100.0
+
+
+def _read_error_selection(
+    error_dir: Path, schema, target_mach: float
+) -> Tuple[Dict[Tuple[int, int], Dict[str, set]], int]:
     thresholds = {"VF": 10.0, "VG": 50.0, "VA": 50.0}
     component_map = {
         "VF": ("frequency",),
@@ -455,9 +484,27 @@ def _read_error_selection(error_dir: Path, schema) -> Tuple[Dict[Tuple[int, int]
         name: int(identifier) for identifier, name in EXCITATION_NAMES.items()
     }
     selection: Dict[Tuple[int, int], Dict[str, set]] = {}
-    files = []
-    for scan_type in ("VF", "VG", "VA"):
-        files.extend(sorted(Path(error_dir).glob("ERROR_{}_*.dat".format(scan_type))))
+    files_by_type = {
+        scan_type: sorted(
+            Path(error_dir).glob("ERROR_{}_*.dat".format(scan_type))
+        )
+        for scan_type in ("VF", "VG", "VA")
+    }
+    missing_types = [
+        scan_type for scan_type, paths in files_by_type.items() if not paths
+    ]
+    if missing_types:
+        raise FileNotFoundError(
+            "Missing ERROR file(s) for {} in {}".format(
+                ", ".join(missing_types), error_dir
+            )
+        )
+    files = [
+        error_path
+        for scan_type in ("VF", "VG", "VA")
+        for error_path in files_by_type[scan_type]
+    ]
+    matched_rows = 0
     for error_path in files:
         parts = error_path.stem.split("_")
         if len(parts) < 5 or parts[0].upper() != "ERROR":
@@ -469,7 +516,22 @@ def _read_error_selection(error_dir: Path, schema) -> Tuple[Dict[Tuple[int, int]
         scan_type = parts[1].upper()
         with error_path.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
+            if not reader.fieldnames or "M" not in reader.fieldnames:
+                raise ValueError(
+                    "ERROR file must contain an M column for strict target-Mach filtering: {}".format(
+                        error_path
+                    )
+                )
             for row in reader:
+                try:
+                    row_mach = float(row.get("M", ""))
+                except (TypeError, ValueError):
+                    continue
+                if not math.isclose(
+                    row_mach, float(target_mach), rel_tol=0.0, abs_tol=1e-9
+                ):
+                    continue
+                matched_rows += 1
                 channel_value = str(row.get("ch", "")).strip()
                 channel_id = schema.id_by_name.get(channel_value)
                 if channel_id is None:
@@ -490,6 +552,18 @@ def _read_error_selection(error_dir: Path, schema) -> Tuple[Dict[Tuple[int, int]
                     component_selection = selection.setdefault(key, {})
                     for component in component_map[scan_type]:
                         component_selection.setdefault(component, set()).add(slot_index)
+    if matched_rows == 0:
+        raise ValueError(
+            "No ERROR rows match the current target Mach {:.8g} in {}".format(
+                target_mach, error_dir
+            )
+        )
+    print(
+        "[ERROR-MACH] target={:.8g} matched_rows={}".format(
+            target_mach, matched_rows
+        ),
+        flush=True,
+    )
     return selection, len(files)
 
 
@@ -604,12 +678,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         channel_names_present(raw_sim_rows, sim_source_names),
     )
     configure_channel_names(schema.channel_names)
+    target_mach = _resolve_target_mach(base_dir)
+    print("[TARGET-MACH] current correction Mach={:.8g}".format(target_mach), flush=True)
     error_dir = _resolve_error_directory(base_dir)
     if not error_dir.is_dir():
         raise FileNotFoundError(
             "ERROR_user.py output directory does not exist: {}".format(error_dir)
         )
-    error_selection, error_file_count = _read_error_selection(error_dir, schema)
+    error_selection, error_file_count = _read_error_selection(
+        error_dir, schema, target_mach
+    )
     if error_file_count == 0:
         raise FileNotFoundError(
             "No ERROR_VF/ERROR_VG/ERROR_VA files were found in {}".format(error_dir)
@@ -653,6 +731,46 @@ def main(argv: Optional[List[str]] = None) -> int:
         prefix="xgd_correction_dataset_"
     )
     generated_dataset_dir = Path(generated_dataset_tmp.name)
+
+    # Restrict OE extraction itself to the current target Mach. The user's
+    # selected_CG_path.txt remains untouched.
+    target_selected_cg_path = generated_dataset_dir / "selected_CG_target_mach.txt"
+    selected_cg_names = []
+    with selected_cg_path.open("r", encoding="utf-8-sig") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            name = line.strip()
+            if not name:
+                continue
+            try:
+                _, file_mach = parse_HM_from_filename(Path(name))
+            except Exception as exc:
+                raise ValueError(
+                    "Cannot parse H/M from selected_CG entry at line {}: {}".format(
+                        line_number, name
+                    )
+                ) from exc
+            if math.isclose(
+                float(file_mach), target_mach, rel_tol=0.0, abs_tol=1e-9
+            ):
+                selected_cg_names.append(name)
+
+    if not selected_cg_names:
+        raise ValueError(
+            "selected_CG_path.txt contains no real-data file for target Mach {:.8g}".format(
+                target_mach
+            )
+        )
+
+    with target_selected_cg_path.open("w", encoding="utf-8") as handle:
+        handle.write("\\n".join(selected_cg_names) + "\\n")
+
+    print(
+        "[CORRECTION-MACH] target={:.8g} selected_files={} (of selected_CG list)".format(
+            target_mach, len(selected_cg_names)
+        ),
+        flush=True,
+    )
+
     oe_channel_mapping = {
         item.name: (item.channel_id, item.excitation_position)
         for item in schema.channels
@@ -662,7 +780,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         batch_process_split(
             data_dir,
             generated_dataset_dir,
-            selected_cg_path,
+            target_selected_cg_path,
             reserved_names_dir=(base_version_dir / "dataset_snapshot"),
             modal_band_config_path=base_dir / "极点频段配置.xlsx",
             channel_mapping=oe_channel_mapping,
@@ -697,6 +815,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     correction_group_owner: Dict[Tuple[int, int, int], Path] = {}
     for path in correction_paths:
         file_rows = read_real_dataset(path)
+        unexpected_machs = sorted(
+            {
+                float(row[1])
+                for row in file_rows
+                if not math.isclose(
+                    float(row[1]), target_mach, rel_tol=0.0, abs_tol=1e-9
+                )
+            }
+        )
+        if unexpected_machs:
+            raise ValueError(
+                "Correction dataset {} contains Mach values outside target {:.8g}: {}".format(
+                    path, target_mach, unexpected_machs
+                )
+            )
         file_groups = group_rows(file_rows, source=str(path))
         for key in file_groups:
             previous = correction_group_owner.get(key)
