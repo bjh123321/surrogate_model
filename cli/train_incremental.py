@@ -762,7 +762,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     with target_selected_cg_path.open("w", encoding="utf-8") as handle:
-        handle.write("\\n".join(selected_cg_names) + "\\n")
+        handle.write("\n".join(selected_cg_names) + "\n")
 
     print(
         "[CORRECTION-MACH] target={:.8g} selected_files={} (of selected_CG list)".format(
