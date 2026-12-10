@@ -33,6 +33,7 @@ def load_paths_ini(paths_ini: str) -> Dict[str, str]:
 
 VERBOSE = True
 MAX_MATCH_DIFF = 0.1
+MACH_MATCH_ATOL = 1e-9
 SCAN_TYPES = ("HF", "HG", "HA", "VF", "VG", "VA")
 H_SCAN_TYPES = ("HF", "HG", "HA")
 V_SCAN_TYPES = ("VF", "VG", "VA")
@@ -244,6 +245,27 @@ def choose_nearest_pred_file(folder: Path, a_info: Dict[str, object], scan_type:
     if not cands:
         return None
     target_fixed_val = float(a_info["fixed_val"])
+
+    # Mach matching is exact; the legacy tolerance remains only for height.
+    if str(a_info["fixed_axis"]).upper() == "M":
+        exact = [
+            item for item in cands
+            if np.isclose(
+                float(item["fixed_val"]),
+                target_fixed_val,
+                rtol=0.0,
+                atol=MACH_MATCH_ATOL,
+            )
+        ]
+        if len(exact) > 1:
+            raise ValueError(
+                "Multiple prediction files have the exact fixed Mach {:.8g}: {}".format(
+                    target_fixed_val,
+                    [item["name"] for item in exact],
+                )
+            )
+        return exact[0] if exact else None
+
     nearest = min(cands, key=lambda x: abs(float(x["fixed_val"]) - target_fixed_val))
     if abs(float(nearest["fixed_val"]) - target_fixed_val) > MAX_MATCH_DIFF:
         return None
@@ -280,8 +302,7 @@ def calc_error_for_one_pair(a_file: Path, pred_info: Dict[str, object], out_dir:
     a_scan_col = a_cols[scan_axis]
     p_scan_col = pred_cols[scan_axis]
 
-    # 文件已经按文件名中的固定轴完成配对。扫描文件内部不再检查或筛选固定轴：
-    # VF/VG/VA 只按 M + 通道匹配，HF/HG/HA 只按 H + 通道匹配。
+    # Mach values must match exactly; only height retains the legacy nearest-value tolerance.
     pred_scan_vals = df_pred[p_scan_col].dropna().to_numpy(dtype=float)
     if pred_scan_vals.size == 0:
         raise ValueError(f"{pred_info['name']} 中扫描轴列 {p_scan_col} 没有有效数值")
@@ -291,25 +312,53 @@ def calc_error_for_one_pair(a_file: Path, pred_info: Dict[str, object], out_dir:
     unique_targets = sorted(df_a[a_scan_col].dropna().astype(float).unique().tolist())
 
     for target_scan in unique_targets:
-        matched_scan = nearest_value(pred_scan_vals, target_scan)
         df_a_grp = df_a[np.isclose(df_a[a_scan_col].astype(float), target_scan, atol=1e-12, rtol=0.0)].copy()
-        scan_diff = abs(matched_scan - target_scan)
-        if scan_diff > MAX_MATCH_DIFF:
-            log(
-                f"[WARN] {a_file.name} 扫描轴 {scan_axis}={target_scan:.6g} "
-                f"没有差值不超过 {MAX_MATCH_DIFF:g} 的预测点；最近={matched_scan:.6g}，"
-                f"差值={scan_diff:.6g}"
-            )
-            for _, a_row in df_a_grp.iterrows():
-                result_rows.append([
-                    to_float(a_row[a_cols["H"]]),
-                    to_float(a_row[a_cols["M"]]),
-                    clean_channel(a_row[a_cols["ch"]]),
-                    np.nan,
-                    np.nan,
-                    np.nan,
-                ])
-            continue
+
+        if str(scan_axis).upper() == "M":
+            matching_values = pred_scan_vals[
+                np.isclose(
+                    pred_scan_vals,
+                    target_scan,
+                    rtol=0.0,
+                    atol=MACH_MATCH_ATOL,
+                )
+            ]
+            if matching_values.size == 0:
+                log(
+                    f"[WARN] {a_file.name} 马赫数 M={target_scan:.8g} "
+                    "没有完全匹配的预测点；不使用其他 Mach 替代"
+                )
+                for _, a_row in df_a_grp.iterrows():
+                    result_rows.append([
+                        to_float(a_row[a_cols["H"]]),
+                        to_float(a_row[a_cols["M"]]),
+                        clean_channel(a_row[a_cols["ch"]]),
+                        np.nan,
+                        np.nan,
+                        np.nan,
+                    ])
+                continue
+            matched_scan = float(matching_values[0])
+        else:
+            matched_scan = nearest_value(pred_scan_vals, target_scan)
+            scan_diff = abs(matched_scan - target_scan)
+            if scan_diff > MAX_MATCH_DIFF:
+                log(
+                    f"[WARN] {a_file.name} 扫描轴 {scan_axis}={target_scan:.6g} "
+                    f"没有差值不超过 {MAX_MATCH_DIFF:g} 的预测点；最近={matched_scan:.6g}，"
+                    f"差值={scan_diff:.6g}"
+                )
+                for _, a_row in df_a_grp.iterrows():
+                    result_rows.append([
+                        to_float(a_row[a_cols["H"]]),
+                        to_float(a_row[a_cols["M"]]),
+                        clean_channel(a_row[a_cols["ch"]]),
+                        np.nan,
+                        np.nan,
+                        np.nan,
+                    ])
+                continue
+
         df_p_grp = df_pred[np.isclose(df_pred[p_scan_col].astype(float), matched_scan, atol=1e-12, rtol=0.0)].copy()
         df_p_grp = df_p_grp.set_index(pred_cols["ch"], drop=False)
 
